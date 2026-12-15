@@ -9,12 +9,6 @@ import korea_market  # 같은 폴더의 korea_market.py (국내 시장 체온계
 SITE_TITLE = "동하아빠의 주식투자"
 st.set_page_config(page_title=SITE_TITLE, layout="wide")
 
-# 임시 진단 (?krxdiag=1)
-if st.query_params.get("krxdiag"):
-    import krx_diag
-    krx_diag.run()
-    st.stop()
-
 # 2) 사이드바 꾸미기 (CSS). 색을 바꾸고 싶으면 # 뒤의 색상 코드만 고치면 됨
 st.markdown(
     """

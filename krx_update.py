@@ -40,10 +40,18 @@ def _num(s):
 def krx_login(session, kid, kpw):
     session.get(KRX + "/contents/MDC/MAIN/main/index.cmd", timeout=20)
     url = KRX + "/contents/MDC/COMS/client/MDCCOMS001D1.cmd"
-    j = session.post(url, data={"mbrId": kid, "pw": kpw}, timeout=20).json()
+    def post(data):
+        for wait in (5, 15):
+            r = session.post(url, data=data, timeout=20)
+            try:
+                return r.json()
+            except ValueError:
+                time.sleep(wait)
+        raise RuntimeError("KRX가 로그인 응답 대신 웹페이지를 돌려줌 (잠시 차단된 것 같음, 20~30분 뒤 다시 시도)")
+    j = post({"mbrId": kid, "pw": kpw})
     code = j.get("_error_code", "")
     if code == "CD011":   # 중복 로그인 -> 기존 접속을 끊고 다시 로그인 (KRX 로그인 화면과 같은 방식)
-        j = session.post(url, data={"mbrId": kid, "pw": kpw, "skipDup": "Y"}, timeout=20).json()
+        j = post({"mbrId": kid, "pw": kpw, "skipDup": "Y"})
         code = j.get("_error_code", "")
     if code != "CD001":
         raise RuntimeError(f"KRX 로그인 실패 ({code} {j.get('_error_message', '')})")
@@ -109,14 +117,18 @@ def fetch_krx(session, start, end):
 
 # ---------------- 국고채 금리 (KRX 장외 채권수익률 = 금융투자협회 최종호가수익률) ----------------
 # 금융투자협회 사이트는 해외 서버 접속을 막아서, 같은 값을 보여주는 KRX 메뉴에서 받음
-def fetch_bond(session, day):
-    """day: 'YYYYMMDD' -> (국고채 5년, 10년). 값이 없으면 None"""
-    rows = krx_json(session, bld="dbms/MDC/STAT/standard/MDCSTAT11401", inqTpCd="T", trdDd=day)
-    v = {x["ITM_TP_NM"].strip(): x["LST_ORD_BAS_YD"] for x in rows}
-    try:
-        return float(v["국고채 5년"]), float(v["국고채 10년"])
-    except (KeyError, ValueError):
-        return None
+def fetch_bonds(session, start, end):
+    """기간 조회 2번(국고채 5년=3007, 10년=3013) -> {YYYYMMDD: (5년, 10년)}"""
+    out = {}
+    for code, col in (("3007", "y5"), ("3013", "y10")):
+        rows = krx_json(session, bld="dbms/MDC/STAT/standard/MDCSTAT11402", inqTpCd="E",
+                        strtDd=start, endDd=end, bndKindTpCd=code)
+        for x in rows:
+            try:
+                out.setdefault(x["DISCLS_DD"].replace("/", ""), {})[col] = float(x["LST_ORD_BAS_YD"])
+            except (KeyError, ValueError):
+                pass
+    return {d: (v["y5"], v["y10"]) for d, v in out.items() if "y5" in v and "y10" in v}
 
 
 # ---------------- GitHub 저장 ----------------
@@ -155,13 +167,12 @@ def run_update(log):
 
     added, skipped = [], []
     log("국고채 금리 조회 중…")
+    bonds = fetch_bonds(s, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))
     for day in sorted(rows):
-        bond = fetch_bond(s, day)
-        time.sleep(0.3)
-        if bond is None:
+        if day not in bonds:
             skipped.append(day)
             continue
-        rec = {"date": pd.Timestamp(day), "y5": bond[0], "y10": bond[1], **rows[day]}
+        rec = {"date": pd.Timestamp(day), "y5": bonds[day][0], "y10": bonds[day][1], **rows[day]}
         df = df[df["date"] != rec["date"]]
         df = pd.concat([df, pd.DataFrame([rec])], ignore_index=True)
         added.append(day)
