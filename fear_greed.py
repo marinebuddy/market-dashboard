@@ -1349,6 +1349,236 @@ def plot_fear_greed_kr(df, label, price_col, market):
     plt.close(fig)
 
 
+# ------------------------------------------------------------
+# 원본 코드 13) Elder Impulse · 14) DeMark TD Setup · 16) 개인 항복 산점도
+# ------------------------------------------------------------
+KR_PRICE_COLOR = '#2F2F2F'
+CAPITULATION_MIN_DAYS = 2
+LABEL_RETURN_THRESHOLD = 5.0   # 수익률 절대값(%)이 이 이상이면 날짜 표시
+LABEL_FLOW_THRESHOLD = 1.5     # 개인 순매수 절대값(조원)이 이 이상이면 날짜 표시
+
+
+def add_kr_price_indicators(kr):
+    kr = kr.copy()
+    for lb in ['KOSPI', 'KOSDAQ']:
+        px = kr[lb]
+        kr[f'{lb}_EMA13'] = px.ewm(span=13, adjust=False).mean()
+        macd = px.ewm(span=12, adjust=False).mean() - px.ewm(span=26, adjust=False).mean()
+        kr[f'{lb}_MACD_Hist'] = macd - macd.ewm(span=9, adjust=False).mean()
+        kr = add_td_setup_counts(kr, price_col=lb, label=lb)
+    return kr
+
+
+def plot_impulse_kr(df, lb, title):
+    if df.empty:
+        st.info(f'{title}: 표시할 데이터가 없습니다.')
+        return
+    colors = get_impulse_colors(df, f'{lb}_EMA13', f'{lb}_MACD_Hist')
+    fig, ax = plt.subplots(figsize=(18, 7))
+    ax.plot(df.index, df[lb], color=KR_PRICE_COLOR, lw=1.5)
+    ax.scatter(df.index, df[lb], c=colors, s=20)
+    ax.grid(True, alpha=GRID_ALPHA)
+    ax.set_title(title)
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+    last = {'green': '초록 (상승 임펄스)', 'red': '빨강 (하락 임펄스)', 'blue': '파랑 (중립)'}.get(colors[-1], '-')
+    st.caption(f'{lb} 최근 색: **{last}**')
+
+
+def plot_td_kr(df, lb, title):
+    if df.empty:
+        st.info(f'{title}: 표시할 데이터가 없습니다.')
+        return
+    sell, buy = f'{lb}_TD_SellSetup', f'{lb}_TD_BuySetup'
+    fig, ax = plt.subplots(figsize=(18, 7))
+    l1, = ax.plot(df.index, df[lb], color=KR_PRICE_COLOR, lw=1.5, label=lb)
+    ax.set_ylabel(lb, color=KR_PRICE_COLOR)
+    ax.grid(True, alpha=GRID_ALPHA)
+    ax2 = ax.twinx()
+    l2, = ax2.plot(df.index, df[sell], color='red', lw=1.2, label='TD Sell Setup')
+    l3, = ax2.plot(df.index, df[buy], color='blue', lw=1.2, label='TD Buy Setup')
+    ax2.set_ylabel('TD Setup Count')
+    ax2.set_ylim(0, float(df[[sell, buy]].max().max()) + 2)
+    ax.legend([l1, l2, l3], [l.get_label() for l in [l1, l2, l3]], loc='upper left')
+    ax.set_title(title)
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+    st.caption(f'{lb} 현재 카운트: Sell Setup **{int(df[sell].iloc[-1])}** · Buy Setup **{int(df[buy].iloc[-1])}**')
+
+
+def latest_true_streak(mask, min_length=2):
+    mask = pd.Series(mask).fillna(False).astype(bool).reset_index(drop=True)
+    latest, cur = [], []
+    for i, flag in enumerate(mask):
+        if flag:
+            cur.append(i)
+        else:
+            if len(cur) >= min_length:
+                latest = cur.copy()
+            cur = []
+    if len(cur) >= min_length:
+        latest = cur.copy()
+    return latest
+
+
+def plot_capitulation_kr(display_months):
+    k = pd.read_csv(KR_CSV, parse_dates=['date']).set_index('date').sort_index()
+    df = pd.DataFrame({'KOSPI': k['kospi'], 'Flow': k['ind_net']})
+    df['Ret'] = df['KOSPI'].pct_change() * 100
+    df['FlowT'] = df['Flow'] / 10000          # 억원 -> 조원
+    df['Q3'] = (df['Ret'] < 0) & (df['FlowT'] < 0)
+    df = df.dropna(subset=['Ret', 'FlowT'])
+    cutoff = df.index.max() - pd.DateOffset(months=display_months)
+    d = df[df.index >= cutoff].reset_index()
+    if d.empty:
+        st.info('표시할 데이터가 없습니다.')
+        return
+    latest_year = int(d['date'].max().year)
+    cur_year = d['date'].dt.year == latest_year
+    d['Cap'] = False
+    pos = latest_true_streak(d['Q3'], CAPITULATION_MIN_DAYS)
+    if pos:
+        d.loc[pos, 'Cap'] = True
+
+    fig, ax = plt.subplots(figsize=(14, 10))
+    x, y = d['Ret'], d['FlowT']
+    xl = max(5, np.ceil(np.nanmax(np.abs(x)) / 5) * 5)
+    yl = max(2, np.ceil(np.nanmax(np.abs(y)) / 2) * 2)
+    ax.set_xlim(-xl, xl); ax.set_ylim(-yl, yl)
+    ax.axvspan(-xl, 0, ymin=0, ymax=0.5, color='#FFCDD2', alpha=0.45, zorder=0)
+    ax.axhline(0, color='gray', lw=1.1); ax.axvline(0, color='gray', lw=1.1)
+    hist = ~cur_year
+    ax.scatter(x[hist], y[hist], s=90, color='#B0BEC5', edgecolor='#546E7A', lw=1, alpha=.82, label='Historical Data', zorder=2)
+    normal = cur_year & ~d['Q3'] & ~d['Cap']
+    ax.scatter(x[normal], y[normal], s=135, color='#F57C00', edgecolor='#455A64', lw=1.2, alpha=.9, label=f'{latest_year}', zorder=3)
+    q3 = cur_year & d['Q3'] & ~d['Cap']
+    ax.scatter(x[q3], y[q3], s=155, color='#FFC107', edgecolor='#455A64', lw=1.3, alpha=.95, label='Third Quadrant (Single Day)', zorder=4)
+    ax.scatter(x[d['Cap']], y[d['Cap']], s=300, color='red', edgecolor='darkred', lw=1.5, alpha=.95, label='Capitulation Candidate', zorder=6)
+    if len(d) >= 2 and x.nunique() >= 2:
+        slope, inter = np.polyfit(x, y, 1)
+        xs = np.linspace(x.min(), x.max(), 200)
+        ax.plot(xs, slope * xs + inter, ls=':', lw=3, color='#1565C0', label=f'Regression Line (Correlation {x.corr(y):.2f})', zorder=1)
+    lab = cur_year & ((x.abs() >= LABEL_RETURN_THRESHOLD) | (y.abs() >= LABEL_FLOW_THRESHOLD) | d['Cap'])
+    for _, r in d[lab].iterrows():
+        colr, fs = ('red', 13) if r['Cap'] else (('#8D6E00', 10) if r['Q3'] else ('#E65100', 10))
+        xo = 8 if r['Ret'] >= 0 else -8
+        yo = 10 if r['FlowT'] >= 0 else -14
+        ax.annotate(r['date'].strftime('%b %d'), xy=(r['Ret'], r['FlowT']), xytext=(xo, yo), textcoords='offset points',
+                    ha='left' if xo > 0 else 'right', va='bottom' if yo > 0 else 'top', fontsize=fs, fontweight='bold', color=colr, zorder=7)
+    ax.text(-xl * .92, -yl * .88, 'Third Quadrant\nKOSPI Down + Individuals Net Selling', color='red', fontsize=15, fontweight='bold', ha='left', va='bottom')
+    last = d.iloc[-1]
+    if last['Cap']:
+        status = f'Capitulation candidate: {int(d["Cap"].sum())} consecutive trading days in Q3'
+    elif last['Q3']:
+        status = 'Entered Q3: confirmation requires another day'
+    else:
+        status = 'No individual capitulation signal'
+    ax.set_title(f'KOSPI Daily Return vs Individual Net Buying\nAs of {last["date"]:%Y-%m-%d} | {status}', fontsize=16, fontweight='bold')
+    ax.set_xlabel('KOSPI Daily Return (%)', fontsize=12)
+    ax.set_ylabel('Individual Net Buying (KRW Trillion)', fontsize=12)
+    ax.grid(True, ls=':', alpha=.35)
+    ax.legend(loc='best', frameon=True)
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+
+    streak = 0
+    for f in d['Q3'].iloc[::-1]:
+        if bool(f):
+            streak += 1
+        else:
+            break
+    verdict = ('개인 항복(Capitulation) 후보 발생' if streak >= CAPITULATION_MIN_DAYS
+               else '3사분면 진입, 하루 더 확인 필요' if streak == 1 else '개인 항복 신호 없음')
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric('코스피 일간 수익률', f'{last["Ret"]:+.2f}%')
+    c2.metric('개인 순매수', f'{last["FlowT"]:+.2f}조원')
+    c3.metric('3사분면 연속', f'{streak}거래일')
+    c4.metric('판정', verdict)
+
+
+KR_GUIDE = """
+### 이 화면은 무엇인가
+국내 증시(코스피·코스닥)의 **투자 심리 온도**를 0~100 점수로 만들고, 그 점수의 **방향 전환(오실레이터)**과
+**시장 국면(MA60)**, **단기 추세 신호(Elder Impulse·TD Setup)**, **개인 투자자 항복 여부**를 함께 보는 화면입니다.
+미국 피어앤그리드와 같은 틀로 만들었고, 계산식은 원본 Colab 코드(안2 + MA60)와 똑같습니다.
+
+---
+
+### 1. Fear & Greed 지수 (0~100)
+6개 지표를 각각 0~1로 환산한 뒤 가중 합산해 100을 곱합니다.
+
+| 지표 | 계산 | 비중 | 높을수록 |
+|---|---|---|---|
+| 125일 모멘텀 | (지수 − 125일 평균) ÷ 125일 평균 × 100 | 20% | 탐욕 |
+| RSI 10일 | 최근 10일 상승폭 평균 ÷ (상승+하락폭 평균) | 20% | 탐욕 |
+| VKOSPI | 코스피200 변동성지수 | 20% | **공포** (역으로 반영) |
+| Put/Call | 코스피200 옵션 풋 매수량 5일 평균 ÷ 콜 매수량 5일 평균 | 20% | **공포** (역으로 반영) |
+| 국채선물지수 차이 | 10년 국채선물지수 − 5년 국채선물 추종지수 | 10% | 탐욕 |
+| 국고채 금리차 | 국고 10년 − 5년 금리 (%p) | 10% | 탐욕 |
+
+- **0~1 환산**: 전체 기간의 최솟값=0, 최댓값=1로 바꿉니다(Min-Max). 그래서 **새 데이터가 들어오면 과거 점수도 조금씩 바뀔 수 있습니다.** 사후 비교용이지, 그날그날 확정되는 신호가 아닙니다.
+- **125거래일 필요**: 모멘텀 계산에 125일 평균이 필요해서 데이터 시작(2025-12-12) 후 약 6개월이 지나야 점수가 나옵니다.
+- **읽는 법**: 20 이하는 극단적 공포, 50은 중립, 80 이상은 극단적 탐욕입니다. 점선 20/50/80이 기준선입니다.
+
+### 2. F&G EMA20 (주황선)
+피어앤그리드 점수의 20일 지수이동평균입니다. 하루하루의 흔들림을 걸러 **심리의 큰 흐름**을 봅니다.
+파란선(당일 점수)이 주황선 위로 올라가면 심리가 좋아지는 중, 아래로 내려가면 나빠지는 중입니다.
+
+### 3. Oscillator (보라선, 오른쪽 끝 축)
+피어앤그리드 점수에 MACD를 적용한 값입니다. (12일 EMA − 26일 EMA) − 그 값의 9일 EMA.
+- **0 위**: 심리 개선 속도가 빨라지는 중 / **0 아래**: 심리 악화 속도가 빨라지는 중
+- **0선을 아래→위로 뚫을 때**: 공포가 꺾이기 시작하는 신호로 많이 봅니다.
+- **빨간 점선(P90) / 파란 점선(P10)**: 전체 기간 오실레이터의 상위 10%·하위 10% 값입니다. P90 위는 과열, P10 아래는 과매도 구간 참고선입니다(사후 기준).
+
+### 4. 시장 국면 배경 (MA60, 3일 확인)
+- **초록 배경 = 상승장**: 지수가 60일 이동평균(청록 점선) 위
+- **분홍 배경 = 하락장**: 지수가 60일 이동평균 아래
+- **회색 = 판단 불가**: 60일 평균이 아직 계산되지 않은 구간
+- 반대 국면이 **3거래일 연속**이어야 바뀝니다. 하루 이틀 잠깐 넘나드는 속임 신호를 거르기 위해서입니다.
+- 같은 피어앤그리드 점수라도 **상승장의 공포(눌림목)**와 **하락장의 공포(추세 하락)**는 의미가 다릅니다.
+
+### 5. Elder Impulse
+지수 위에 점 색으로 단기 추세의 힘을 표시합니다.
+- **초록**: 13일 EMA 상승 + MACD 히스토그램 상승 → 매수 힘 우세 (공매도·매도 자제 구간)
+- **빨강**: 13일 EMA 하락 + MACD 히스토그램 하락 → 매도 힘 우세 (신규 매수 자제 구간)
+- **파랑**: 둘이 엇갈림 → 중립, 추세 전환 가능성
+- 빨강이 이어지다 **파랑으로 바뀌는 시점**이 하락 힘이 약해지는 첫 신호로 쓰입니다.
+
+### 6. DeMark TD Setup (Sell=4, Buy=2, 사용자 설정)
+- **Sell Setup(빨강)**: 오늘 종가가 **4거래일 전** 종가보다 높은 날이 연속된 일수 → 숫자가 클수록 단기 과열
+- **Buy Setup(파랑)**: 오늘 종가가 **2거래일 전** 종가보다 낮은 날이 연속된 일수 → 숫자가 클수록 단기 과매도
+- 원래 디마크 방식은 둘 다 4일 전 비교·9카운트 완성이지만, 이 화면은 원본 코드의 설정(Sell=4, Buy=2)을 그대로 씁니다.
+- 카운트가 길게 쌓인 뒤 0으로 끊기는 시점이 단기 반전 후보입니다.
+
+### 7. 개인 항복(Capitulation) 산점도
+- **X축**: 코스피 일간 수익률(%) / **Y축**: 개인 순매수(조원, KRX 코스피 시장 기준)
+- **3사분면(왼쪽 아래, 빨간 음영)**: 지수가 빠지는데 개인도 판 날 = 개인이 버티지 못하고 던진 날
+- **노란 점**: 올해의 하루짜리 3사분면 / **빨간 큰 점**: 3사분면이 **2거래일 이상 연속**된 가장 최근 구간 = **개인 항복 후보**
+- **파란 점선**: 회귀선. 상관계수가 음수(−)면 "오르면 팔고 내리면 사는" 역추세 매매가 강하다는 뜻입니다.
+- 개인이 연속으로 던진 뒤에는 매도 물량이 바닥나 **단기 바닥**이 나오는 경우가 많아 참고합니다.
+- ※ 개인 순매수는 KRX 코스피 시장 기준으로 바꿔서, 원본 엑셀의 값과 조금 다릅니다.
+
+---
+
+### 함께 보는 법 (예시)
+| 상황 | 해석 |
+|---|---|
+| 상승장(초록) + F&G 30 이하 + 오실레이터 0선 상향 돌파 | 상승 추세 속 눌림목 매수 후보 |
+| 하락장(분홍) + F&G 낮음 + 개인 항복 후보(빨간 점) + Impulse 빨강→파랑 | 투매 막바지·단기 반등 후보 |
+| F&G 80 이상 + 오실레이터 P90 위 + TD Sell 카운트 길게 누적 | 단기 과열, 비중 축소 검토 |
+| 하락장 + F&G 하락 지속 + Impulse 빨강 | 추세 하락 중, 바닥 확인 전 관망 |
+
+### 데이터와 한계
+- **출처**: KRX 정보데이터시스템(지수, VKOSPI, 국채선물지수, 옵션 투자자별 매수량, 투자자별 순매수), 금융투자협회 최종호가수익률(국고채 5년·10년)
+- **기간**: 2025-12-12부터. 자료가 쌓일수록 Min-Max 기준과 분위선이 안정됩니다.
+- **옵션 만기일**(매월 둘째 목요일) 전후에는 옵션 거래량이 크게 변해 Put/Call이 왜곡될 수 있어 5일 평균을 씁니다.
+- 이 화면은 투자 판단을 돕는 참고 도구이며, 매매 신호를 보장하지 않습니다.
+"""
+
+
 def show_korea():
     st.title('국내 피어앤그리드')
     display_months = st.sidebar.selectbox(
@@ -1360,6 +1590,7 @@ def show_korea():
         kr = load_korea_data()
         kr = calculate_fear_greed_kr(kr, 'KOSPI', 'KOSPI')
         kr = calculate_fear_greed_kr(kr, 'KOSDAQ', 'KOSDAQ')
+        kr = add_kr_price_indicators(kr)
     except Exception as error:
         st.error(f'국내 데이터를 불러오지 못했습니다: {error}')
         return
@@ -1381,5 +1612,24 @@ def show_korea():
 
     cutoff = kr.index.max() - pd.DateOffset(months=display_months)
     recent = kr[kr.index >= cutoff]
-    plot_fear_greed_kr(recent, 'KOSPI', 'KOSPI', 'KOSPI')
-    plot_fear_greed_kr(recent, 'KOSDAQ', 'KOSDAQ', 'KOSDAQ')
+    n = display_months
+    tab_fg, tab_imp, tab_td, tab_cap, tab_help = st.tabs(
+        ['Fear & Greed', 'Elder Impulse', 'DeMark TD Setup', '개인 항복(Capitulation)', '📖 상세 설명'])
+    with tab_fg:
+        plot_fear_greed_kr(recent, 'KOSPI', 'KOSPI', 'KOSPI')
+        plot_fear_greed_kr(recent, 'KOSDAQ', 'KOSDAQ', 'KOSDAQ')
+        st.caption('보는 법: 파란선(당일 심리)이 주황선(EMA20) 위면 심리 개선, 보라선(오실레이터)이 0선을 위로 뚫으면 공포 둔화. '
+                   '자세한 내용은 「📖 상세 설명」 탭.')
+    with tab_imp:
+        plot_impulse_kr(recent, 'KOSPI', f'KOSPI – Elder Impulse System (Last {n} Months)')
+        plot_impulse_kr(recent, 'KOSDAQ', f'KOSDAQ – Elder Impulse System (Last {n} Months)')
+        st.caption('초록 = EMA13·MACD히스토그램 동반 상승(매수 힘), 빨강 = 동반 하락(매도 힘), 파랑 = 엇갈림(중립)')
+    with tab_td:
+        plot_td_kr(recent, 'KOSPI', f'KOSPI – Daily DeMark TD Setup (Sell=4, Buy=2, Last {n} Months)')
+        plot_td_kr(recent, 'KOSDAQ', f'KOSDAQ – Daily DeMark TD Setup (Sell=4, Buy=2, Last {n} Months)')
+        st.caption('Sell Setup = 종가 > 4일 전 종가 연속 일수(단기 과열), Buy Setup = 종가 < 2일 전 종가 연속 일수(단기 과매도)')
+    with tab_cap:
+        plot_capitulation_kr(display_months)
+        st.caption('3사분면(지수 하락 + 개인 순매도)이 2거래일 이상 이어지면 개인 항복 후보(빨간 점). 개인 순매수는 KRX 코스피 기준.')
+    with tab_help:
+        st.markdown(KR_GUIDE)
