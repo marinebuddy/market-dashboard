@@ -1204,23 +1204,35 @@ def show():
 
 
 # ============================================================
-# 7) 국내 피어앤그리드 (코스피 · 코스닥)
-#    미국 버전과 같은 방식: 4개 지표 동일가중 25% -> EMA20 -> MACD 오실레이터
-#    - 125일 모멘텀, RSI 10일 : 지수 (야후 장기 시세 + KRX 확정치)
-#    - VKOSPI (높을수록 공포)   : KRX
-#    - 위험선호: 20일 주식 수익률 - 20일 10년 국채선물 수익률 (CNN 'Safe Haven' 방식)
+# 7) 국내 피어앤그리드 (코스피 · 코스닥) — Option 2 + MA60 (3일 확인)
+#    6개 지표를 최근 125거래일 범위로 0~1 환산 (미래 데이터 미사용)
+#    모멘텀·RSI·VKOSPI(역)·풋콜비율(역) 각 20%, 선물 스프레드·금리 스프레드 각 10%
+#      - 선물 스프레드: 지수 20일 수익률 - 10년 국채선물 20일 수익률 (주식 선호도)
+#      - 금리 스프레드: 국고 10년 - 5년 (bp)
+#    -> EMA20, MACD 오실레이터 / 가격 MA60 위·아래 3일 연속이면 상승장·하락장
 # ============================================================
 
-KR_CSV = __import__('pathlib').Path(__file__).parent / 'data' / 'krx_market.csv'
+from pathlib import Path
+from matplotlib.patches import Patch
+
+KR_CSV = Path(__file__).parent / 'data' / 'krx_market.csv'
+KR_WINDOW = 125
+KR_WEIGHTS = {'Momentum': 0.20, 'RSI': 0.20, 'VKOSPI': 0.20, 'PutCall': 0.20,
+              'FuturesSpread': 0.10, 'YieldSpread': 0.10}
+KR_INVERSE = {'VKOSPI', 'PutCall'}   # 높을수록 공포인 지표
 
 
 @st.cache_data(ttl=3600)
 def load_korea_data():
     krx = pd.read_csv(KR_CSV, parse_dates=['date']).set_index('date').sort_index()
-    data = krx[['kospi', 'kosdaq', 'vkospi', 'f10']].rename(
-        columns={'kospi': 'KOSPI', 'kosdaq': 'KOSDAQ', 'vkospi': 'VKOSPI', 'f10': 'F10'})
-
-    # 125일 이동평균을 처음부터 계산하려면 그 전 시세가 필요 -> 야후에서 앞부분만 보충
+    data = pd.DataFrame({
+        'KOSPI': krx['kospi'], 'KOSDAQ': krx['kosdaq'], 'VKOSPI': krx['vkospi'],
+        'F10': krx['f10'],
+        # 만기일 왜곡을 줄이려고 5일 합계로 풋콜비율 계산
+        'PutCall': krx['put_total'].rolling(5).sum() / krx['call_total'].rolling(5).sum(),
+        'YieldSpread': (krx['y10'] - krx['y5']) * 100,
+    })
+    # 125일·60일 이동평균에 필요한 앞쪽 지수 시세는 야후에서 보충
     try:
         raw = yf.download(['^KS11', '^KQ11'], start='2024-06-01', auto_adjust=False,
                           progress=False, group_by='column')
@@ -1229,45 +1241,124 @@ def load_korea_data():
         before = close[close.index < data.index.min()][['KOSPI', 'KOSDAQ']]
         data = pd.concat([before, data]).sort_index()
     except Exception:
-        pass   # 야후 실패 시 KRX 자료만 사용 (모멘텀은 125일 이후부터 계산)
+        pass
     return data
 
 
 def calculate_fear_greed_kr(df, index_col, label):
     result = df.copy()
-    work = result[[index_col, 'VKOSPI', 'F10']].copy()
+    px = result[index_col]
+    ma125 = px.rolling(125).mean()
+    feats = pd.DataFrame({
+        'Momentum': (px - ma125) / ma125 * 100,
+        'RSI': calculate_rsi(px, window=10),
+        'VKOSPI': result['VKOSPI'],
+        'PutCall': result['PutCall'],
+        'FuturesSpread': (px.pct_change(20) - result['F10'].pct_change(20)) * 100,
+        'YieldSpread': result['YieldSpread'],
+    })
+    feats = feats.replace([np.inf, -np.inf], np.nan)
 
-    ma125 = work[index_col].rolling(125).mean()
-    work['Momentum'] = (work[index_col] - ma125) / ma125 * 100
-    work['RSI'] = calculate_rsi(work[index_col], window=10)
-    work['RiskAppetite'] = (work[index_col].pct_change(20) - work['F10'].pct_change(20)) * 100
+    lo = feats.rolling(KR_WINDOW, min_periods=KR_WINDOW).min()
+    hi = feats.rolling(KR_WINDOW, min_periods=KR_WINDOW).max()
+    scaled = ((feats - lo) / (hi - lo).replace(0, np.nan)).clip(0, 1)
+    for c in KR_INVERSE:
+        scaled[c] = 1 - scaled[c]
+    fgi = sum(scaled[c] * w for c, w in KR_WEIGHTS.items()).dropna()
 
-    feats = ['Momentum', 'RSI', 'VKOSPI', 'RiskAppetite']
-    valid = work[feats].replace([np.inf, -np.inf], np.nan).dropna()
-    out_cols = ['FG_Score', 'FG_EMA20_Score', 'Oscillator']
-    for c in out_cols:
+    for c in ['FG_Score', 'FG_EMA20_Score', 'Oscillator', 'MA60', 'Regime']:
         result[f'{label}_{c}'] = np.nan
-    if valid.empty:
+    if fgi.empty:
         return result
-
-    sc = pd.DataFrame(MinMaxScaler().fit_transform(valid), index=valid.index, columns=feats)
-    fgi = (sc['Momentum'] * 0.25 + sc['RiskAppetite'] * 0.25
-           + (1 - sc['VKOSPI']) * 0.25 + sc['RSI'] * 0.25)
     _, _, osc = calculate_macd_components(fgi)
+    result.loc[fgi.index, f'{label}_FG_Score'] = fgi * 100
+    result.loc[fgi.index, f'{label}_FG_EMA20_Score'] = fgi.ewm(span=20, adjust=False).mean() * 100
+    result.loc[fgi.index, f'{label}_Oscillator'] = osc
 
-    result.loc[valid.index, f'{label}_FG_Score'] = fgi * 100
-    result.loc[valid.index, f'{label}_FG_EMA20_Score'] = fgi.ewm(span=20, adjust=False).mean() * 100
-    result.loc[valid.index, f'{label}_Oscillator'] = osc
+    # 가격 MA60 + 3일 연속 확인 국면
+    ma60 = px.rolling(60).mean()
+    above = (px > ma60).astype(float).where(ma60.notna())
+    up3 = above.rolling(3).sum() == 3
+    dn3 = above.rolling(3).sum() == 0
+    regime = pd.Series(np.where(up3, 1.0, np.where(dn3, -1.0, np.nan)), index=px.index).ffill()
+    result[f'{label}_MA60'] = ma60
+    result[f'{label}_Regime'] = regime
     return result
+
+
+def plot_fear_greed_kr(df_all, df, label, price_col, market_name):
+    fg, ema, oc = f'{label}_FG_Score', f'{label}_FG_EMA20_Score', f'{label}_Oscillator'
+    c = df.dropna(subset=[fg, ema, oc, price_col]).copy()
+    if c.empty:
+        st.info(f'{market_name}: 표시할 데이터가 없습니다. (125거래일 필요)')
+        return
+
+    fig, ax = plt.subplots(figsize=(16, 7.5))
+    fig.subplots_adjust(right=0.82, bottom=0.2, top=0.86)
+
+    # 배경: 상승장(초록) / 하락장(빨강)
+    reg = c[f'{label}_Regime']
+    seg_start, cur = c.index[0], reg.iloc[0]
+    for i in range(1, len(c) + 1):
+        if i == len(c) or reg.iloc[i] != cur:
+            end = c.index[i] if i < len(c) else c.index[-1]
+            if cur == 1:
+                ax.axvspan(seg_start, end, color='#2e7d32', alpha=0.08, lw=0)
+            elif cur == -1:
+                ax.axvspan(seg_start, end, color='#c62828', alpha=0.08, lw=0)
+            if i < len(c):
+                seg_start, cur = c.index[i], reg.iloc[i]
+
+    l1, = ax.plot(c.index, c[fg], color=COL_FG_INDEX, lw=2.5, label='Fear & Greed')
+    l2, = ax.plot(c.index, c[ema], color=COL_FG_EMA20, lw=2.1, label='F&G EMA20')
+    ax.set_ylim(0, 100)
+    ax.set_ylabel('Fear & Greed Index', color=COL_FG_INDEX)
+    ax.tick_params(axis='y', labelcolor=COL_FG_INDEX)
+    for lv in [20, 50, 80]:
+        ax.axhline(lv, color='gray', lw=0.8, alpha=0.5)
+    ax.grid(True, alpha=GRID_ALPHA)
+
+    axp = ax.twinx()
+    l4, = axp.plot(c.index, c[price_col], color=COL_PRICE, lw=1.5, alpha=0.5, label=market_name)
+    l5, = axp.plot(c.index, c[f'{label}_MA60'], color='#5f7f8f', lw=1.4, ls='--', label='Price MA60')
+    axp.set_ylabel(market_name, color=COL_PRICE)
+
+    axo = ax.twinx()
+    axo.spines['right'].set_position(('axes', 1.11))
+    l3, = axo.plot(c.index, c[oc], color=COL_OSC, lw=2.0, label='Oscillator')
+    axo.axhline(0, color=COL_OSC, lw=0.9, alpha=0.7)
+    osc_all = df_all[oc].dropna()
+    p10, p90 = osc_all.quantile(0.10), osc_all.quantile(0.90)
+    axo.axhline(p90, color='#c62828', lw=1, ls='--', alpha=0.7)
+    axo.axhline(p10, color='#1565C0', lw=1, ls='--', alpha=0.7)
+    axo.set_ylabel('Oscillator', color=COL_OSC)
+    axo.tick_params(axis='y', labelcolor=COL_OSC)
+
+    ax.legend([l1, l2, l3, l4, l5], [l.get_label() for l in [l1, l2, l3, l4, l5]],
+              loc='upper left', ncol=3, frameon=True)
+    fig.legend(handles=[Patch(color='#2e7d32', alpha=0.15, label='Bull regime'),
+                        Patch(color='#c62828', alpha=0.15, label='Bear regime')],
+               loc='lower center', ncol=2, frameon=False, bbox_to_anchor=(0.45, 0.07))
+
+    last = c.iloc[-1]
+    fig.suptitle(f'{market_name} | Option 2 + MA60 (3-day confirmation)', fontsize=15)
+    ax.set_title(f'{c.index[-1]:%Y-%m-%d}   Fear & Greed {last[fg]:.1f} | '
+                 f'EMA20 {last[ema]:.1f} | Oscillator {last[oc]:+.4f}', fontsize=12)
+    fig.text(0.07, 0.015,
+             'Option 2: Momentum, RSI, VKOSPI, Put/Call 20% each; futures spread and yield spread 10% each.\n'
+             'Dashed horizontal lines: full-sample oscillator P10/P90 (retrospective reference only). '
+             'F&G requires 125 trading days.', fontsize=9, color='#555555')
+    st.pyplot(fig)
+    plt.close(fig)
 
 
 def show_korea():
     st.title('국내 피어앤그리드')
     display_months = st.sidebar.selectbox(
-        '그래프 표시 기간', [6, 12, 18], index=1,
+        '그래프 표시 기간', [6, 12, 18], index=0,
         format_func=lambda m: f'최근 {m}개월', key='kr_fg_months')
-    st.caption('125일 모멘텀 · RSI 10일 · VKOSPI · 위험선호(주식-국채선물 20일 수익률 차) 동일가중 '
-               '+ EMA20 + Oscillator | 데이터: KRX')
+    st.caption('Option 2: 모멘텀·RSI·VKOSPI·풋콜비율 각 20%, 선물 스프레드·금리 스프레드 각 10% '
+               '(최근 125거래일 범위 환산) + EMA20 + Oscillator | 배경: 가격 MA60 3일 연속 확인 국면 | 데이터: KRX')
     try:
         kr = load_korea_data()
         kr = calculate_fear_greed_kr(kr, 'KOSPI', 'KOSPI')
@@ -1276,12 +1367,21 @@ def show_korea():
         st.error(f'국내 데이터를 불러오지 못했습니다: {error}')
         return
 
-    show_latest_fear_greed(kr, 'KOSPI', 'KOSPI', 'KOSPI')
-    show_latest_fear_greed(kr, 'KOSDAQ', 'KOSDAQ', 'KOSDAQ')
+    for lb in ['KOSPI', 'KOSDAQ']:
+        v = kr.dropna(subset=[f'{lb}_FG_Score'])
+        if v.empty:
+            continue
+        last = v.iloc[-1]
+        regime = {1.0: '상승장', -1.0: '하락장'}.get(last[f'{lb}_Regime'], '-')
+        st.caption(f'{lb} · 기준일 {last.name:%Y-%m-%d}')
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric(lb, f'{last[lb]:,.2f}')
+        c2.metric('Fear & Greed', f'{last[f"{lb}_FG_Score"]:.1f}')
+        c3.metric('F&G EMA20', f'{last[f"{lb}_FG_EMA20_Score"]:.1f}')
+        c4.metric('Oscillator', f'{last[f"{lb}_Oscillator"]:+.4f}')
+        c5.metric('국면 (MA60)', regime)
 
     cutoff = kr.index.max() - pd.DateOffset(months=display_months)
     recent = kr[kr.index >= cutoff]
-    plot_fear_greed_combined(recent, label='KOSPI', price_col='KOSPI', market_name='KOSPI')
-    plot_fear_greed_combined(recent, label='KOSDAQ', price_col='KOSDAQ', market_name='KOSDAQ')
-    st.caption('※ VKOSPI·국채선물 자료가 2025-12-12부터라 0~100 눈금은 그 이후 범위 기준입니다. '
-               '자료가 쌓일수록 미국 버전과 비슷한 기준이 됩니다.')
+    plot_fear_greed_kr(kr, recent, 'KOSPI', 'KOSPI', 'KOSPI')
+    plot_fear_greed_kr(kr, recent, 'KOSDAQ', 'KOSDAQ', 'KOSDAQ')
