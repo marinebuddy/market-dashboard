@@ -1,13 +1,12 @@
 # ============================================================
 # 데이터 업데이트 (대시보드의 [데이터 업데이트] 버튼)
 #   1) KRX 로그인 → 지수·VKOSPI·국채선물지수·옵션 투자자별 매수량·개인 순매수 조회
-#   2) 금융투자협회 최종호가수익률(확정치) → 국고채 5년·10년
+#   2) 국고채 5년·10년 (KRX 장외 채권수익률 = 금융투자협회 최종호가수익률)
 #   3) data/krx_market.csv 에 합쳐서 GitHub에 저장
 # 필요한 Streamlit Secrets: KRX_ID, KRX_PW, GITHUB_TOKEN
 # ============================================================
 
 import base64
-import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -96,26 +95,16 @@ def fetch_krx(session, start, end):
     return rows
 
 
-# ---------------- 금융투자협회 최종호가수익률 ----------------
-def fetch_bond(day):
-    """day: 'YYYYMMDD' -> (5년, 10년) 확정치. 확정 전이면 None"""
-    body = ('<?xml version="1.0" encoding="utf-8"?><message><proframeHeader>'
-            '<pfmAppName>BIS-KOFIABOND</pfmAppName><pfmSvcName>BISLastAskPrcROPSrchSO</pfmSvcName>'
-            '<pfmFnName>listDay</pfmFnName></proframeHeader><systemHeader></systemHeader>'
-            f'<BISComDspDatDTO><val1>{day}</val1></BISComDspDatDTO></message>')
-    r = requests.post("https://www.kofiabond.or.kr/proframeWeb/XMLSERVICES/", data=body.encode("utf-8"),
-                      headers={"Content-Type": "text/xml; charset=UTF-8", "User-Agent": HEADERS["User-Agent"]},
-                      timeout=20)
-    root = ET.fromstring(r.content)
-    vals = {}
-    for e in root.iter("BISComDspDatDTO"):
-        name = (e.findtext("val1") or "").strip()
-        final = (e.findtext("val4") or "").strip()     # val4 = 당일 확정(오후) 최종호가수익률
-        if name in ("국고채권(5년)", "국고채권(10년)") and final:
-            vals[name] = float(final)
-    if len(vals) == 2:
-        return vals["국고채권(5년)"], vals["국고채권(10년)"]
-    return None
+# ---------------- 국고채 금리 (KRX 장외 채권수익률 = 금융투자협회 최종호가수익률) ----------------
+# 금융투자협회 사이트는 해외 서버 접속을 막아서, 같은 값을 보여주는 KRX 메뉴에서 받음
+def fetch_bond(session, day):
+    """day: 'YYYYMMDD' -> (국고채 5년, 10년). 값이 없으면 None"""
+    rows = krx_json(session, bld="dbms/MDC/STAT/standard/MDCSTAT11401", inqTpCd="T", trdDd=day)
+    v = {x["ITM_TP_NM"].strip(): x["LST_ORD_BAS_YD"] for x in rows}
+    try:
+        return float(v["국고채 5년"]), float(v["국고채 10년"])
+    except (KeyError, ValueError):
+        return None
 
 
 # ---------------- GitHub 저장 ----------------
@@ -153,9 +142,9 @@ def run_update(log):
     rows = fetch_krx(s, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))
 
     added, skipped = [], []
-    log("금융투자협회 국고채 금리 조회 중…")
+    log("국고채 금리 조회 중…")
     for day in sorted(rows):
-        bond = fetch_bond(day)
+        bond = fetch_bond(s, day)
         if bond is None:
             skipped.append(day)
             continue
