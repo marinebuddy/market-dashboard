@@ -1204,150 +1204,147 @@ def show():
 
 
 # ============================================================
-# 7) 국내 피어앤그리드 (코스피 · 코스닥) — Option 2 + MA60 (3일 확인)
-#    6개 지표를 최근 125거래일 범위로 0~1 환산 (미래 데이터 미사용)
-#    모멘텀·RSI·VKOSPI(역)·풋콜비율(역) 각 20%, 선물 스프레드·금리 스프레드 각 10%
-#      - 선물 스프레드: 지수 20일 수익률 - 10년 국채선물 20일 수익률 (주식 선호도)
-#      - 금리 스프레드: 국고 10년 - 5년 (bp)
-#    -> EMA20, MACD 오실레이터 / 가격 MA60 위·아래 3일 연속이면 상승장·하락장
+# 7) 국내 피어앤그리드 (코스피 · 코스닥) — 원본 Colab 코드(안2 + MA60) 그대로
+#    - 125일 모멘텀, RSI 10일, VKOSPI(역), Put/Call(역) 각 20%
+#    - 국채선물지수 차이(10년 - 5년 추종) 10%, 국고채 10년-5년 금리차 10%
+#    - 전체 표본 Min-Max (사후 비교용), EMA20, MACD 오실레이터
+#    - Put/Call = 풋 매수량 5일 평균 / 콜 매수량 5일 평균 (엑셀 '최근월물 PUT/CALL ATM' 열과 동일)
+#    - 시장 국면: 지수 MA60 상회/이하, 반대 국면 3거래일 연속이면 전환
 # ============================================================
 
 from pathlib import Path
 from matplotlib.patches import Patch
+from matplotlib.dates import MonthLocator, DateFormatter
 
 KR_CSV = Path(__file__).parent / 'data' / 'krx_market.csv'
-KR_WINDOW = 125
-KR_WEIGHTS = {'Momentum': 0.20, 'RSI': 0.20, 'VKOSPI': 0.20, 'PutCall': 0.20,
-              'FuturesSpread': 0.10, 'YieldSpread': 0.10}
-KR_INVERSE = {'VKOSPI', 'PutCall'}   # 높을수록 공포인 지표
+REGIME_MA = 60
+REGIME_CONFIRM_DAYS = 3
 
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=600)
 def load_korea_data():
-    krx = pd.read_csv(KR_CSV, parse_dates=['date']).set_index('date').sort_index()
-    data = pd.DataFrame({
-        'KOSPI': krx['kospi'], 'KOSDAQ': krx['kosdaq'], 'VKOSPI': krx['vkospi'],
-        'F10': krx['f10'],
-        # 만기일 왜곡을 줄이려고 5일 합계로 풋콜비율 계산
-        'PutCall': krx['put_total'].rolling(5).sum() / krx['call_total'].rolling(5).sum(),
-        'YieldSpread': (krx['y10'] - krx['y5']) * 100,
+    k = pd.read_csv(KR_CSV, parse_dates=['date']).set_index('date').sort_index()
+    return pd.DataFrame({
+        'KOSPI': k['kospi'], 'KOSDAQ': k['kosdaq'], 'VKOSPI': k['vkospi'],
+        'F5': k['f5'], 'F10': k['f10'], 'Y5': k['y5'], 'Y10': k['y10'],
+        'CALL5': k['call_total'].rolling(5, min_periods=1).mean(),
+        'PUT5': k['put_total'].rolling(5, min_periods=1).mean(),
     })
-    # 125일·60일 이동평균에 필요한 앞쪽 지수 시세는 야후에서 보충
-    try:
-        raw = yf.download(['^KS11', '^KQ11'], start='2024-06-01', auto_adjust=False,
-                          progress=False, group_by='column')
-        close = raw['Close'].rename(columns={'^KS11': 'KOSPI', '^KQ11': 'KOSDAQ'})
-        close.index = pd.to_datetime(close.index).tz_localize(None).normalize()
-        before = close[close.index < data.index.min()][['KOSPI', 'KOSDAQ']]
-        data = pd.concat([before, data]).sort_index()
-    except Exception:
-        pass
-    return data
 
 
 def calculate_fear_greed_kr(df, index_col, label):
-    result = df.copy()
-    px = result[index_col]
+    """원본 calculate_fear_greed + calculate_macd + build_fg_history 국면 판정"""
+    r = df.copy()
+    px = r[index_col]
     ma125 = px.rolling(125).mean()
     feats = pd.DataFrame({
         'Momentum': (px - ma125) / ma125 * 100,
-        'RSI': calculate_rsi(px, window=10),
-        'VKOSPI': result['VKOSPI'],
-        'PutCall': result['PutCall'],
-        'FuturesSpread': (px.pct_change(20) - result['F10'].pct_change(20)) * 100,
-        'YieldSpread': result['YieldSpread'],
-    })
-    feats = feats.replace([np.inf, -np.inf], np.nan)
+        'PutCall': r['PUT5'] / r['CALL5'].replace(0, np.nan),
+        'Volatility': r['VKOSPI'],
+        'BondDiff': r['Y10'] - r['Y5'],
+        'FuturesDiff': r['F10'] - r['F5'],
+        'RSI_10': calculate_rsi(px, window=10),
+    }).replace([np.inf, -np.inf], np.nan)
+    valid = feats.dropna()
 
-    lo = feats.rolling(KR_WINDOW, min_periods=KR_WINDOW).min()
-    hi = feats.rolling(KR_WINDOW, min_periods=KR_WINDOW).max()
-    scaled = ((feats - lo) / (hi - lo).replace(0, np.nan)).clip(0, 1)
-    for c in KR_INVERSE:
-        scaled[c] = 1 - scaled[c]
-    fgi = sum(scaled[c] * w for c, w in KR_WEIGHTS.items()).dropna()
+    for c in ['FG_Score', 'FG_EMA20_Score', 'Oscillator']:
+        r[f'{label}_{c}'] = np.nan
+    if not valid.empty:
+        sc = pd.DataFrame(MinMaxScaler().fit_transform(valid), index=valid.index, columns=valid.columns)
+        fgi = (sc['Momentum'] * 0.20 + (1 - sc['PutCall']) * 0.20 + (1 - sc['Volatility']) * 0.20
+               + sc['BondDiff'] * 0.10 + sc['FuturesDiff'] * 0.10 + sc['RSI_10'] * 0.20)
+        full = pd.Series(np.nan, index=r.index)
+        full.loc[fgi.index] = fgi
+        # 원본과 같이 NaN 포함 전체 열에 EMA/MACD 적용
+        ema12 = full.ewm(span=12, adjust=False).mean()
+        ema26 = full.ewm(span=26, adjust=False).mean()
+        macd = ema12 - ema26
+        osc = macd - macd.ewm(span=9, adjust=False).mean()
+        r[f'{label}_FG_Score'] = full * 100
+        r[f'{label}_FG_EMA20_Score'] = full.ewm(span=20, adjust=False).mean() * 100
+        r[f'{label}_Oscillator'] = osc
 
-    for c in ['FG_Score', 'FG_EMA20_Score', 'Oscillator', 'MA60', 'Regime']:
-        result[f'{label}_{c}'] = np.nan
-    if fgi.empty:
-        return result
-    _, _, osc = calculate_macd_components(fgi)
-    result.loc[fgi.index, f'{label}_FG_Score'] = fgi * 100
-    result.loc[fgi.index, f'{label}_FG_EMA20_Score'] = fgi.ewm(span=20, adjust=False).mean() * 100
-    result.loc[fgi.index, f'{label}_Oscillator'] = osc
+    ma60 = px.rolling(REGIME_MA, min_periods=REGIME_MA).mean()
+    state, streak, regimes = None, 0, []
+    for close, ma in zip(px, ma60):
+        if not (np.isfinite(close) and np.isfinite(ma)):
+            regimes.append(None); streak = 0; continue
+        raw = 'Bull' if close > ma else 'Bear'
+        if state is None:
+            state = raw
+        elif raw == state:
+            streak = 0
+        else:
+            streak += 1
+            if streak >= REGIME_CONFIRM_DAYS:
+                state, streak = raw, 0
+        regimes.append(state)
+    r[f'{label}_MA60'] = ma60
+    r[f'{label}_Regime'] = regimes
+    osc_valid = r.loc[r[f'{label}_FG_Score'].notna(), f'{label}_Oscillator'].dropna()
+    r[f'{label}_P10'] = osc_valid.quantile(.10) if len(osc_valid) else np.nan
+    r[f'{label}_P90'] = osc_valid.quantile(.90) if len(osc_valid) else np.nan
+    return r
 
-    # 가격 MA60 + 3일 연속 확인 국면
-    ma60 = px.rolling(60).mean()
-    above = (px > ma60).astype(float).where(ma60.notna())
-    up3 = above.rolling(3).sum() == 3
-    dn3 = above.rolling(3).sum() == 0
-    regime = pd.Series(np.where(up3, 1.0, np.where(dn3, -1.0, np.nan)), index=px.index).ffill()
-    result[f'{label}_MA60'] = ma60
-    result[f'{label}_Regime'] = regime
-    return result
 
-
-def plot_fear_greed_kr(df_all, df, label, price_col, market_name):
+def plot_fear_greed_kr(df, label, price_col, market):
     fg, ema, oc = f'{label}_FG_Score', f'{label}_FG_EMA20_Score', f'{label}_Oscillator'
-    c = df.dropna(subset=[fg, ema, oc, price_col]).copy()
-    if c.empty:
-        st.info(f'{market_name}: 표시할 데이터가 없습니다. (125거래일 필요)')
+    df = df.copy()
+    if df.empty or df[fg].dropna().empty:
+        st.info(f'{market}: 표시할 데이터가 없습니다. (125거래일 필요)')
         return
+    fig, ax_fg = plt.subplots(figsize=(18, 8))
+    fig.subplots_adjust(left=.08, right=.80, bottom=.19, top=.85)
 
-    fig, ax = plt.subplots(figsize=(16, 7.5))
-    fig.subplots_adjust(right=0.82, bottom=0.2, top=0.86)
+    dates = df.index.tolist()
+    states = df[f'{label}_Regime'].fillna('Unknown').tolist()
+    palette = {'Bull': '#DDF1E5', 'Bear': '#F7E1E4', 'Unknown': '#EEEEEE'}
+    start, prev = dates[0], states[0]
+    for date, state in zip(dates[1:], states[1:]):
+        if state != prev:
+            ax_fg.axvspan(start, date, color=palette[prev], alpha=.75, lw=0)
+            start, prev = date, state
+    ax_fg.axvspan(start, dates[-1] + pd.Timedelta(days=1), color=palette[prev], alpha=.75, lw=0)
 
-    # 배경: 상승장(초록) / 하락장(빨강)
-    reg = c[f'{label}_Regime']
-    seg_start, cur = c.index[0], reg.iloc[0]
-    for i in range(1, len(c) + 1):
-        if i == len(c) or reg.iloc[i] != cur:
-            end = c.index[i] if i < len(c) else c.index[-1]
-            if cur == 1:
-                ax.axvspan(seg_start, end, color='#2e7d32', alpha=0.08, lw=0)
-            elif cur == -1:
-                ax.axvspan(seg_start, end, color='#c62828', alpha=0.08, lw=0)
-            if i < len(c):
-                seg_start, cur = c.index[i], reg.iloc[i]
+    l_fg, = ax_fg.plot(df.index, df[fg], color=COL_FG_INDEX, lw=2.5, label='Fear & Greed')
+    l_ema, = ax_fg.plot(df.index, df[ema].where(df[fg].notna()), color=COL_FG_EMA20, lw=2.1, label='F&G EMA20')
+    ax_fg.set_ylim(0, 100)
+    ax_fg.set_ylabel('Fear & Greed Index', color=COL_FG_INDEX)
+    ax_fg.tick_params(axis='y', labelcolor=COL_FG_INDEX)
+    for level in [20, 50, 80]:
+        ax_fg.axhline(level, color='gray', ls='--', lw=.8, alpha=.5)
+    ax_fg.grid(True, alpha=GRID_ALPHA)
+    ax_fg.xaxis.set_major_locator(MonthLocator())
+    ax_fg.xaxis.set_major_formatter(DateFormatter('%Y-%m'))
+    ax_fg.set_xlim(dates[0], dates[-1] + pd.Timedelta(days=1))
 
-    l1, = ax.plot(c.index, c[fg], color=COL_FG_INDEX, lw=2.5, label='Fear & Greed')
-    l2, = ax.plot(c.index, c[ema], color=COL_FG_EMA20, lw=2.1, label='F&G EMA20')
-    ax.set_ylim(0, 100)
-    ax.set_ylabel('Fear & Greed Index', color=COL_FG_INDEX)
-    ax.tick_params(axis='y', labelcolor=COL_FG_INDEX)
-    for lv in [20, 50, 80]:
-        ax.axhline(lv, color='gray', lw=0.8, alpha=0.5)
-    ax.grid(True, alpha=GRID_ALPHA)
+    ax_price = ax_fg.twinx()
+    l_price, = ax_price.plot(df.index, df[price_col], color='#777777', lw=1.6, alpha=.72, label=market)
+    l_ma, = ax_price.plot(df.index, df[f'{label}_MA60'], color='#319C94', ls='--', lw=1.5, label=f'Price MA{REGIME_MA}')
+    ax_price.set_ylabel(market, color='#777777')
+    ax_price.tick_params(axis='y', labelcolor='#777777')
 
-    axp = ax.twinx()
-    l4, = axp.plot(c.index, c[price_col], color=COL_PRICE, lw=1.5, alpha=0.5, label=market_name)
-    l5, = axp.plot(c.index, c[f'{label}_MA60'], color='#5f7f8f', lw=1.4, ls='--', label='Price MA60')
-    axp.set_ylabel(market_name, color=COL_PRICE)
+    ax_osc = ax_fg.twinx()
+    ax_osc.spines['right'].set_position(('axes', 1.12))
+    l_osc, = ax_osc.plot(df.index, df[oc].where(df[fg].notna()), color=COL_OSC, lw=2, label='Oscillator')
+    ax_osc.axhline(0, color=COL_OSC, lw=.9, alpha=.7)
+    ax_osc.axhline(df[f'{label}_P10'].iloc[-1], color='#2374C6', ls='--', lw=1, alpha=.85)
+    ax_osc.axhline(df[f'{label}_P90'].iloc[-1], color='#D64545', ls='--', lw=1, alpha=.85)
+    ax_osc.set_ylabel('Oscillator', color=COL_OSC)
+    ax_osc.tick_params(axis='y', labelcolor=COL_OSC)
 
-    axo = ax.twinx()
-    axo.spines['right'].set_position(('axes', 1.11))
-    l3, = axo.plot(c.index, c[oc], color=COL_OSC, lw=2.0, label='Oscillator')
-    axo.axhline(0, color=COL_OSC, lw=0.9, alpha=0.7)
-    osc_all = df_all[oc].dropna()
-    p10, p90 = osc_all.quantile(0.10), osc_all.quantile(0.90)
-    axo.axhline(p90, color='#c62828', lw=1, ls='--', alpha=0.7)
-    axo.axhline(p10, color='#1565C0', lw=1, ls='--', alpha=0.7)
-    axo.set_ylabel('Oscillator', color=COL_OSC)
-    axo.tick_params(axis='y', labelcolor=COL_OSC)
-
-    ax.legend([l1, l2, l3, l4, l5], [l.get_label() for l in [l1, l2, l3, l4, l5]],
-              loc='upper left', ncol=3, frameon=True)
-    fig.legend(handles=[Patch(color='#2e7d32', alpha=0.15, label='Bull regime'),
-                        Patch(color='#c62828', alpha=0.15, label='Bear regime')],
-               loc='lower center', ncol=2, frameon=False, bbox_to_anchor=(0.45, 0.07))
-
-    last = c.iloc[-1]
-    fig.suptitle(f'{market_name} | Option 2 + MA60 (3-day confirmation)', fontsize=15)
-    ax.set_title(f'{c.index[-1]:%Y-%m-%d}   Fear & Greed {last[fg]:.1f} | '
-                 f'EMA20 {last[ema]:.1f} | Oscillator {last[oc]:+.4f}', fontsize=12)
-    fig.text(0.07, 0.015,
-             'Option 2: Momentum, RSI, VKOSPI, Put/Call 20% each; futures spread and yield spread 10% each.\n'
-             'Dashed horizontal lines: full-sample oscillator P10/P90 (retrospective reference only). '
-             'F&G requires 125 trading days.', fontsize=9, color='#555555')
+    latest = df.dropna(subset=[fg, oc]).iloc[-1]
+    fig.suptitle(f'{market} | Option 2 + MA{REGIME_MA} ({REGIME_CONFIRM_DAYS}-day confirmation)', fontsize=18, y=.98)
+    ax_fg.set_title(f"{latest.name:%Y-%m-%d}   Fear & Greed {latest[fg]:.1f} | EMA20 {latest[ema]:.1f} | "
+                    f"Oscillator {latest[oc]:+.4f}", fontsize=13, pad=10)
+    ax_fg.legend(handles=[l_fg, l_ema, l_osc, l_price, l_ma], loc='upper left', ncol=3, frameon=True)
+    fig.legend(handles=[Patch(facecolor=palette[k], label=v) for k, v in
+                        [('Bull', 'Bull regime'), ('Bear', 'Bear regime'), ('Unknown', 'Not available')]],
+               loc='lower center', bbox_to_anchor=(.47, .09), ncol=3, frameon=False)
+    fig.text(.08, .055, 'Option 2: Momentum, RSI, VKOSPI, Put/Call 20% each; futures spread and yield spread 10% each.',
+             fontsize=10, color='#666666')
+    fig.text(.08, .028, 'Dashed horizontal lines: full-sample oscillator P10/P90 (retrospective reference only). '
+             'F&G requires 125 trading days.', fontsize=10, color='#666666')
     st.pyplot(fig)
     plt.close(fig)
 
@@ -1355,10 +1352,10 @@ def plot_fear_greed_kr(df_all, df, label, price_col, market_name):
 def show_korea():
     st.title('국내 피어앤그리드')
     display_months = st.sidebar.selectbox(
-        '그래프 표시 기간', [6, 12, 18], index=0,
+        '그래프 표시 기간', [6, 12, 18], index=1,
         format_func=lambda m: f'최근 {m}개월', key='kr_fg_months')
-    st.caption('Option 2: 모멘텀·RSI·VKOSPI·풋콜비율 각 20%, 선물 스프레드·금리 스프레드 각 10% '
-               '(최근 125거래일 범위 환산) + EMA20 + Oscillator | 배경: 가격 MA60 3일 연속 확인 국면 | 데이터: KRX')
+    st.caption('안2: 125일 모멘텀 · RSI 10일 · VKOSPI · Put/Call 각 20%, 국채선물지수 차이 · 국고채 10년-5년 금리차 각 10% '
+               '+ EMA20 + Oscillator | 배경: MA60 국면(3거래일 확인) | 데이터: KRX · 금융투자협회')
     try:
         kr = load_korea_data()
         kr = calculate_fear_greed_kr(kr, 'KOSPI', 'KOSPI')
@@ -1370,18 +1367,19 @@ def show_korea():
     for lb in ['KOSPI', 'KOSDAQ']:
         v = kr.dropna(subset=[f'{lb}_FG_Score'])
         if v.empty:
+            st.info(f'{lb}: 125거래일이 쌓인 뒤부터 계산됩니다.')
             continue
         last = v.iloc[-1]
-        regime = {1.0: '상승장', -1.0: '하락장'}.get(last[f'{lb}_Regime'], '-')
+        regime = {'Bull': '상승장', 'Bear': '하락장'}.get(kr[f'{lb}_Regime'].iloc[-1], '-')
         st.caption(f'{lb} · 기준일 {last.name:%Y-%m-%d}')
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric(lb, f'{last[lb]:,.2f}')
         c2.metric('Fear & Greed', f'{last[f"{lb}_FG_Score"]:.1f}')
         c3.metric('F&G EMA20', f'{last[f"{lb}_FG_EMA20_Score"]:.1f}')
         c4.metric('Oscillator', f'{last[f"{lb}_Oscillator"]:+.4f}')
-        c5.metric('국면 (MA60)', regime)
+        c5.metric(f'국면 (MA{REGIME_MA})', regime)
 
     cutoff = kr.index.max() - pd.DateOffset(months=display_months)
     recent = kr[kr.index >= cutoff]
-    plot_fear_greed_kr(kr, recent, 'KOSPI', 'KOSPI', 'KOSPI')
-    plot_fear_greed_kr(kr, recent, 'KOSDAQ', 'KOSDAQ', 'KOSDAQ')
+    plot_fear_greed_kr(recent, 'KOSPI', 'KOSPI', 'KOSPI')
+    plot_fear_greed_kr(recent, 'KOSDAQ', 'KOSDAQ', 'KOSDAQ')
