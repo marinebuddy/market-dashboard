@@ -1155,8 +1155,7 @@ def show():
     try:
         data = build_all(load_data())
     except Exception as error:
-        st.error(f'미국 데이터를 불러오지 못했습니다: {error}')
-        show_korea(display_months)   # 미국 데이터가 안 와도 국내 차트는 보여줌
+        st.error(f'데이터를 불러오지 못했습니다: {error}')
         return
 
     cutoff_date = data.index.max() - pd.DateOffset(months=display_months)
@@ -1172,7 +1171,6 @@ def show():
     with tab_fg:
         plot_fear_greed_combined(recent, label='SPX', price_col='S&P500', market_name='S&P500')
         plot_fear_greed_combined(recent, label='NDX', price_col='NASDAQ', market_name='NASDAQ')
-        show_korea(display_months)
 
     with tab_ma:
         for label in ['QQQ', 'SPY']:
@@ -1263,9 +1261,11 @@ def calculate_fear_greed_kr(df, index_col, label):
     return result
 
 
-def show_korea(display_months):
-    st.divider()
-    st.header('국내 피어앤그리드')
+def show_korea():
+    st.title('국내 피어앤그리드')
+    display_months = st.sidebar.selectbox(
+        '그래프 표시 기간', [6, 12, 18], index=1,
+        format_func=lambda m: f'최근 {m}개월', key='kr_fg_months')
     st.caption('125일 모멘텀 · RSI 10일 · VKOSPI · 위험선호(주식-국채선물 20일 수익률 차) 동일가중 '
                '+ EMA20 + Oscillator | 데이터: KRX')
     try:

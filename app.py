@@ -90,6 +90,7 @@ MENU = {
     },
     "심리 지표": {
         "미국 피어앤그리드": fear_greed.show,
+        "국내 피어앤그리드": fear_greed.show_korea,
         "CNN 피어앤그리드": macro.show_cnn_fear_greed,
     },
 }
