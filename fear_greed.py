@@ -1155,7 +1155,8 @@ def show():
     try:
         data = build_all(load_data())
     except Exception as error:
-        st.error(f'데이터를 불러오지 못했습니다: {error}')
+        st.error(f'미국 데이터를 불러오지 못했습니다: {error}')
+        show_korea(display_months)   # 미국 데이터가 안 와도 국내 차트는 보여줌
         return
 
     cutoff_date = data.index.max() - pd.DateOffset(months=display_months)
