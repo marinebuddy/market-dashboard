@@ -7,6 +7,7 @@
 # ============================================================
 
 import base64
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -49,11 +50,22 @@ def krx_login(session, kid, kpw):
 
 
 def krx_json(session, **params):
-    r = session.post(KRX + "/comm/bldAttendant/getJsonData.cmd",
-                     data={"locale": "ko_KR", "csvxls_isNo": "false", **params}, timeout=30)
-    if r.status_code != 200:
-        raise RuntimeError(f"KRX 조회 실패 (HTTP {r.status_code} {r.text[:40]})")
-    return r.json().get("output", [])
+    """요청이 몰려 KRX가 데이터 대신 웹페이지를 주면 잠시 쉬고 최대 4번 다시 시도"""
+    last = ""
+    for attempt in range(4):
+        try:
+            r = session.post(KRX + "/comm/bldAttendant/getJsonData.cmd",
+                             data={"locale": "ko_KR", "csvxls_isNo": "false", **params}, timeout=30)
+            if r.status_code == 200:
+                try:
+                    return r.json().get("output", [])
+                except ValueError:
+                    pass
+            last = f"HTTP {r.status_code} {r.text[:40]!r}"
+        except requests.RequestException as e:
+            last = type(e).__name__
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"KRX 조회 실패 ({last})")
 
 
 def fetch_krx(session, start, end):
@@ -145,6 +157,7 @@ def run_update(log):
     log("국고채 금리 조회 중…")
     for day in sorted(rows):
         bond = fetch_bond(s, day)
+        time.sleep(0.3)
         if bond is None:
             skipped.append(day)
             continue
