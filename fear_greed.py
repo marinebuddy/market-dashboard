@@ -1586,6 +1586,8 @@ def show_korea():
         format_func=lambda m: f'최근 {m}개월', key='kr_fg_months')
     st.caption('안2: 125일 모멘텀 · RSI 10일 · VKOSPI · Put/Call 각 20%, 국채선물지수 차이 · 국고채 10년-5년 금리차 각 10% '
                '+ EMA20 + Oscillator | 배경: MA60 국면(3거래일 확인) | 데이터: KRX · 금융투자협회')
+    import krx_update
+    krx_update.update_button('kr_fg_update')
     try:
         kr = load_korea_data()
         kr = calculate_fear_greed_kr(kr, 'KOSPI', 'KOSPI')
