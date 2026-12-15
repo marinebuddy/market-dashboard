@@ -1171,6 +1171,7 @@ def show():
     with tab_fg:
         plot_fear_greed_combined(recent, label='SPX', price_col='S&P500', market_name='S&P500')
         plot_fear_greed_combined(recent, label='NDX', price_col='NASDAQ', market_name='NASDAQ')
+        show_korea(display_months)
 
     with tab_ma:
         for label in ['QQQ', 'SPY']:
@@ -1201,3 +1202,85 @@ def show():
         st.dataframe(data[REQUIRED_COLS].notna().sum().rename('유효값 개수'))
         st.write('최근 데이터')
         st.dataframe(data[REQUIRED_COLS].tail())
+
+
+# ============================================================
+# 7) 국내 피어앤그리드 (코스피 · 코스닥)
+#    미국 버전과 같은 방식: 4개 지표 동일가중 25% -> EMA20 -> MACD 오실레이터
+#    - 125일 모멘텀, RSI 10일 : 지수 (야후 장기 시세 + KRX 확정치)
+#    - VKOSPI (높을수록 공포)   : KRX
+#    - 위험선호: 20일 주식 수익률 - 20일 10년 국채선물 수익률 (CNN 'Safe Haven' 방식)
+# ============================================================
+
+KR_CSV = __import__('pathlib').Path(__file__).parent / 'data' / 'krx_market.csv'
+
+
+@st.cache_data(ttl=3600)
+def load_korea_data():
+    krx = pd.read_csv(KR_CSV, parse_dates=['date']).set_index('date').sort_index()
+    data = krx[['kospi', 'kosdaq', 'vkospi', 'f10']].rename(
+        columns={'kospi': 'KOSPI', 'kosdaq': 'KOSDAQ', 'vkospi': 'VKOSPI', 'f10': 'F10'})
+
+    # 125일 이동평균을 처음부터 계산하려면 그 전 시세가 필요 -> 야후에서 앞부분만 보충
+    try:
+        raw = yf.download(['^KS11', '^KQ11'], start='2024-06-01', auto_adjust=False,
+                          progress=False, group_by='column')
+        close = raw['Close'].rename(columns={'^KS11': 'KOSPI', '^KQ11': 'KOSDAQ'})
+        close.index = pd.to_datetime(close.index).tz_localize(None).normalize()
+        before = close[close.index < data.index.min()][['KOSPI', 'KOSDAQ']]
+        data = pd.concat([before, data]).sort_index()
+    except Exception:
+        pass   # 야후 실패 시 KRX 자료만 사용 (모멘텀은 125일 이후부터 계산)
+    return data
+
+
+def calculate_fear_greed_kr(df, index_col, label):
+    result = df.copy()
+    work = result[[index_col, 'VKOSPI', 'F10']].copy()
+
+    ma125 = work[index_col].rolling(125).mean()
+    work['Momentum'] = (work[index_col] - ma125) / ma125 * 100
+    work['RSI'] = calculate_rsi(work[index_col], window=10)
+    work['RiskAppetite'] = (work[index_col].pct_change(20) - work['F10'].pct_change(20)) * 100
+
+    feats = ['Momentum', 'RSI', 'VKOSPI', 'RiskAppetite']
+    valid = work[feats].replace([np.inf, -np.inf], np.nan).dropna()
+    out_cols = ['FG_Score', 'FG_EMA20_Score', 'Oscillator']
+    for c in out_cols:
+        result[f'{label}_{c}'] = np.nan
+    if valid.empty:
+        return result
+
+    sc = pd.DataFrame(MinMaxScaler().fit_transform(valid), index=valid.index, columns=feats)
+    fgi = (sc['Momentum'] * 0.25 + sc['RiskAppetite'] * 0.25
+           + (1 - sc['VKOSPI']) * 0.25 + sc['RSI'] * 0.25)
+    _, _, osc = calculate_macd_components(fgi)
+
+    result.loc[valid.index, f'{label}_FG_Score'] = fgi * 100
+    result.loc[valid.index, f'{label}_FG_EMA20_Score'] = fgi.ewm(span=20, adjust=False).mean() * 100
+    result.loc[valid.index, f'{label}_Oscillator'] = osc
+    return result
+
+
+def show_korea(display_months):
+    st.divider()
+    st.header('국내 피어앤그리드')
+    st.caption('125일 모멘텀 · RSI 10일 · VKOSPI · 위험선호(주식-국채선물 20일 수익률 차) 동일가중 '
+               '+ EMA20 + Oscillator | 데이터: KRX')
+    try:
+        kr = load_korea_data()
+        kr = calculate_fear_greed_kr(kr, 'KOSPI', 'KOSPI')
+        kr = calculate_fear_greed_kr(kr, 'KOSDAQ', 'KOSDAQ')
+    except Exception as error:
+        st.error(f'국내 데이터를 불러오지 못했습니다: {error}')
+        return
+
+    show_latest_fear_greed(kr, 'KOSPI', 'KOSPI', 'KOSPI')
+    show_latest_fear_greed(kr, 'KOSDAQ', 'KOSDAQ', 'KOSDAQ')
+
+    cutoff = kr.index.max() - pd.DateOffset(months=display_months)
+    recent = kr[kr.index >= cutoff]
+    plot_fear_greed_combined(recent, label='KOSPI', price_col='KOSPI', market_name='KOSPI')
+    plot_fear_greed_combined(recent, label='KOSDAQ', price_col='KOSDAQ', market_name='KOSDAQ')
+    st.caption('※ VKOSPI·국채선물 자료가 2025-12-12부터라 0~100 눈금은 그 이후 범위 기준입니다. '
+               '자료가 쌓일수록 미국 버전과 비슷한 기준이 됩니다.')
