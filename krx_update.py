@@ -39,10 +39,12 @@ def _num(s):
 # ---------------- KRX ----------------
 def krx_login(session, kid, kpw):
     session.get(KRX + "/contents/MDC/MAIN/main/index.cmd", timeout=20)
-    r = session.post(KRX + "/contents/MDC/COMS/client/MDCCOMS001D1.cmd",
-                     data={"mbrId": kid, "pw": kpw}, timeout=20)
-    j = r.json()
+    url = KRX + "/contents/MDC/COMS/client/MDCCOMS001D1.cmd"
+    j = session.post(url, data={"mbrId": kid, "pw": kpw}, timeout=20).json()
     code = j.get("_error_code", "")
+    if code == "CD011":   # 중복 로그인 -> 기존 접속을 끊고 다시 로그인 (KRX 로그인 화면과 같은 방식)
+        j = session.post(url, data={"mbrId": kid, "pw": kpw, "skipDup": "Y"}, timeout=20).json()
+        code = j.get("_error_code", "")
     if code != "CD001":
         raise RuntimeError(f"KRX 로그인 실패 ({code} {j.get('_error_message', '')})")
 
