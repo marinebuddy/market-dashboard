@@ -47,11 +47,12 @@ def _get(url, **params):
 
 
 def index_series(api_op, name, start, end):
-    """기간 내 지수 종가 {YYYYMMDD: 종가}"""
-    items, _ = _get(f"{INDEX_API}/{api_op}", idxNm=name, beginBasDt=start, endBasDt=end)
+    """기간 내 지수 종가 {YYYYMMDD: 종가}. 기간 조회에서 빠진 평일은 날짜별로 다시 조회"""
+    end_excl = (pd.Timestamp(end) + pd.Timedelta(days=1)).strftime("%Y%m%d")   # endBasDt는 미만 조건
+    items, _ = _get(f"{INDEX_API}/{api_op}", idxNm=name, beginBasDt=start, endBasDt=end_excl)
     out = {x["basDt"]: float(x["clpr"]) for x in items if x.get("idxNm") == name}
-    if not out:   # 기간 조회가 안 되면 날짜별로
-        for d in pd.bdate_range(start, end).strftime("%Y%m%d"):
+    for d in pd.bdate_range(start, end).strftime("%Y%m%d"):
+        if d not in out:
             items, _ = _get(f"{INDEX_API}/{api_op}", idxNm=name, basDt=d)
             out.update({x["basDt"]: float(x["clpr"]) for x in items if x.get("idxNm") == name})
     return out
@@ -120,10 +121,14 @@ def run_update(log=print):
     now = datetime.now(KST)
     # 공공데이터는 다음 영업일 오후 1시 이후 갱신 → 오늘 13시 이후면 어제까지, 전이면 그저께까지
     end = (now - timedelta(days=1 if now.hour >= 13 else 2)).date()
-    start = (last + timedelta(days=1)).date()
+    # 마지막 날 이후 + 그 전 7일 중 빠진 평일도 다시 확인 (공공데이터 늦은 반영 대비)
+    have = set(df["date"].dt.strftime("%Y%m%d"))
+    gaps = [d for d in pd.bdate_range(last - timedelta(days=7), last).strftime("%Y%m%d") if d not in have]
+    start = (pd.Timestamp(gaps[0]) if gaps else last + timedelta(days=1)).date()
     if end < start:
         return f"이미 최신입니다 (마지막 {last:%Y-%m-%d})"
     new = fetch_range(start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), log)
+    new = new[~new["date"].isin(df.loc[df["source"] == "krx", "date"])]   # KRX 확정치는 유지
     if new.empty:
         return f"새로 받을 데이터가 없습니다 ({start} ~ {end}, 휴장일이거나 아직 갱신 전)"
     df = pd.concat([df[~df["date"].isin(new["date"])], new]).sort_values("date")[COLS]
