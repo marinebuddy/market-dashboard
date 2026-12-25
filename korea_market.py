@@ -45,7 +45,7 @@ def line(df, cols, names, title, y_title="", zero=False):
             color=alt.Color("항목:N", legend=alt.Legend(orient="top", title=None)),
             tooltip=[alt.Tooltip("date:T", format="%Y-%m-%d"), "항목:N", alt.Tooltip("값:Q", format=",.2f")],
         )
-        .properties(height=260)
+        .properties(height=340)
     )
     return chart
 
@@ -88,7 +88,7 @@ def show():
     norm = df[["date"]].copy()
     norm["kospi"] = df["kospi"] / df["kospi"].iloc[0] * 100
     norm["kosdaq"] = df["kosdaq"] / df["kosdaq"].iloc[0] * 100
-    l, r = st.columns(2)
+    l = r = st   # 차트는 한 줄에 하나씩 크게
     l.altair_chart(line(norm, ["kospi", "kosdaq"], ["코스피", "코스닥"], "코스피 vs 코스닥 (시작=100)"), width="stretch")
     r.altair_chart(line(df, ["vkospi"], ["VKOSPI"], "코스피200 변동성지수 (VKOSPI)"), width="stretch")
 
@@ -96,14 +96,14 @@ def show():
     st.subheader("금리")
     if df_all["y10"].tail(1).isna().any():
         st.info("국고채 금리 최신값이 비어 있습니다. Streamlit Secrets에 ECOS_KEY(한국은행 경제통계시스템 무료 키)를 넣으면 업데이트 때 함께 받아옵니다.")
-    l, r = st.columns(2)
+    l = r = st
     l.altair_chart(line(df, ["y5", "y10"], ["국고 5년", "국고 10년"], "국고채 금리 (%)"), width="stretch")
     r.altair_chart(line(df, ["spread_bp"], ["10년-5년"], "장단기 금리차 (bp) — 0에 가까울수록 경기둔화 반영", zero=True), width="stretch")
     st.altair_chart(line(df, ["f5", "f10"], ["5년 국채선물 추종", "10년 국채선물"], "국채선물지수 (금리와 반대로 움직임)"), width="stretch")
 
     # ---------- 4) 옵션 수급 ----------
     st.subheader("코스피200 옵션 수급")
-    l, r = st.columns(2)
+    l = r = st
     l.altair_chart(line(df, ["pcr", "pcr_5d"], ["풋/콜 비율", "5일 평균"], "풋/콜 비율 (1 이상 = 하락 대비 수요 우세)", zero=True), width="stretch")
     di = df.dropna(subset=["call_total"])
     share = di[["call_frgn", "call_ind", "put_frgn", "put_ind"]].sum()
@@ -133,9 +133,9 @@ def show():
             color=alt.condition(alt.datum.ind_net > 0, alt.value("#d9534f"), alt.value("#2b7bba")),
             tooltip=[alt.Tooltip("date:T", format="%Y-%m-%d"), alt.Tooltip("ind_net:Q", format=",.0f")],
         )
-        .properties(height=260)
+        .properties(height=340)
     )
-    l, r = st.columns(2)
+    l = r = st
     l.altair_chart(bars, width="stretch")
     cum = dfi[["date"]].copy()
     cum["개인누적"] = dfi["ind_net"].cumsum()

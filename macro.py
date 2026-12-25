@@ -40,23 +40,20 @@ def show_oil_fx():
     st.caption("WTI유 선물 · 달러/원 · 달러/엔 (야후 파이낸스 기준)")
     period_name = st.sidebar.selectbox("기간", list(PERIODS), index=1, key="oilfx_period")
 
+    # 숫자는 한 줄에 나란히, 차트는 크게 보도록 한 줄에 하나씩
+    closes = {name: load_close(ticker, PERIODS[period_name]) for name, (ticker, _, _) in OIL_FX.items()}
     columns = st.columns(len(OIL_FX))
     for column, (name, (ticker, unit, digits)) in zip(columns, OIL_FX.items()):
-        with column:
-            close = load_close(ticker, PERIODS[period_name])
-            if len(close) < 2:
-                st.warning(f"{name} 데이터를 불러오지 못했습니다.")
-                continue
-            last = close.iloc[-1]
-            prev = close.iloc[-2]
-            change = (last / prev - 1) * 100
-            st.metric(
-                f"{name} ({unit})",
-                f"{last:,.{digits}f}",
-                f"{change:+.2f}%",
-                delta_color="inverse",
-            )
-            st.line_chart(close)
+        close = closes[name]
+        if len(close) < 2:
+            column.warning(f"{name} 데이터를 불러오지 못했습니다.")
+            continue
+        change = (close.iloc[-1] / close.iloc[-2] - 1) * 100
+        column.metric(f"{name} ({unit})", f"{close.iloc[-1]:,.{digits}f}", f"{change:+.2f}%", delta_color="inverse")
+    for name, (ticker, unit, digits) in OIL_FX.items():
+        if len(closes[name]) >= 2:
+            st.subheader(f"{name} ({unit})")
+            st.line_chart(closes[name], height=360)
 
 
 # ============================================================
@@ -122,10 +119,10 @@ def show_yields():
     recent = yields[yields.index >= cutoff]
 
     st.subheader("10년물 · 2년물 금리 (%)")
-    st.line_chart(recent[["10년물", "2년물"]])
+    st.line_chart(recent[["10년물", "2년물"]], height=360)
     st.subheader("10년-2년 금리차 (%p)")
     st.caption("0 아래로 내려가면 장단기 금리 역전입니다.")
-    st.line_chart(recent["10년-2년"])
+    st.line_chart(recent["10년-2년"], height=360)
 
 
 # ============================================================

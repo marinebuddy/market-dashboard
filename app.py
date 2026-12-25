@@ -65,19 +65,20 @@ def show_indices():
     st.caption("주요 지수 종가 흐름")
     period_name = st.sidebar.selectbox("기간", list(PERIODS), index=1)
 
+    # 숫자는 한 줄에 나란히, 차트는 크게 보도록 한 줄에 하나씩
+    closes = {name: load_close(ticker, PERIODS[period_name]) for name, ticker in INDICES.items()}
     columns = st.columns(len(INDICES))
-    for column, (name, ticker) in zip(columns, INDICES.items()):
-        with column:
-            close = load_close(ticker, PERIODS[period_name])
-            if len(close) < 2:
-                st.warning(f"{name} 데이터를 불러오지 못했습니다.")
-                continue
-            last = close.iloc[-1]   # 가장 최근 종가
-            prev = close.iloc[-2]   # 그 전날 종가
-            change = (last / prev - 1) * 100
-            # delta_color="inverse": 상승은 빨강, 하락은 초록으로 표시
-            st.metric(name, f"{last:,.2f}", f"{change:+.2f}%", delta_color="inverse")
-            st.line_chart(close)
+    for column, (name, close) in zip(columns, closes.items()):
+        if len(close) < 2:
+            column.warning(f"{name} 데이터를 불러오지 못했습니다.")
+            continue
+        change = (close.iloc[-1] / close.iloc[-2] - 1) * 100
+        # delta_color="inverse": 상승은 빨강, 하락은 초록으로 표시
+        column.metric(name, f"{close.iloc[-1]:,.2f}", f"{change:+.2f}%", delta_color="inverse")
+    for name, close in closes.items():
+        if len(close) >= 2:
+            st.subheader(name)
+            st.line_chart(close, height=360)
 
 
 # 6) 메뉴 구성: "묶음 제목": {"메뉴 이름": 그 화면을 그리는 함수}
