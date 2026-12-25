@@ -8,6 +8,8 @@ from io import StringIO
 import pandas as pd
 import requests
 import streamlit as st
+
+import chart_util
 import yfinance as yf
 
 PERIODS = {"1개월": "1mo", "3개월": "3mo", "6개월": "6mo", "1년": "1y", "2년": "2y"}
@@ -53,7 +55,7 @@ def show_oil_fx():
     for name, (ticker, unit, digits) in OIL_FX.items():
         if len(closes[name]) >= 2:
             st.subheader(f"{name} ({unit})")
-            st.line_chart(closes[name], height=360)
+            st.altair_chart(chart_util.big_line(closes[name]), width="stretch")
 
 
 # ============================================================
@@ -119,10 +121,10 @@ def show_yields():
     recent = yields[yields.index >= cutoff]
 
     st.subheader("10년물 · 2년물 금리 (%)")
-    st.line_chart(recent[["10년물", "2년물"]], height=360)
+    st.altair_chart(chart_util.big_line(recent[["10년물", "2년물"]]), width="stretch")
     st.subheader("10년-2년 금리차 (%p)")
     st.caption("0 아래로 내려가면 장단기 금리 역전입니다.")
-    st.line_chart(recent["10년-2년"], height=360)
+    st.altair_chart(chart_util.big_line(recent["10년-2년"]), width="stretch")
 
 
 # ============================================================

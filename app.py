@@ -1,4 +1,6 @@
 import streamlit as st
+
+import chart_util
 import yfinance as yf
 
 import fear_greed  # 같은 폴더의 fear_greed.py 파일을 불러옴
@@ -78,7 +80,7 @@ def show_indices():
     for name, close in closes.items():
         if len(close) >= 2:
             st.subheader(name)
-            st.line_chart(close, height=360)
+            st.altair_chart(chart_util.big_line(close), width="stretch")
 
 
 # 6) 메뉴 구성: "묶음 제목": {"메뉴 이름": 그 화면을 그리는 함수}
