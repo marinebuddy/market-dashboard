@@ -1586,8 +1586,9 @@ def show_korea():
         format_func=lambda m: f'최근 {m}개월', key='kr_fg_months')
     st.caption('안2: 125일 모멘텀 · RSI 10일 · VKOSPI · Put/Call 각 20%, 국채선물지수 차이 · 국고채 10년-5년 금리차 각 10% '
                '+ EMA20 + Oscillator | 배경: MA60 국면(3거래일 확인) | 데이터: KRX · 금융투자협회')
-    import krx_update
-    krx_update.update_button('kr_fg_update')
+    _last = pd.read_csv(KR_CSV, usecols=['date'])['date'].max()
+    st.info(f'데이터는 {_last}까지입니다. KRX가 2026-12-25부터 자동 수집을 금지해 업데이트 버튼을 없앴고, '
+            '공공데이터포털·한국은행 ECOS 무료 API로 전환을 준비하고 있습니다.')
     try:
         kr = load_korea_data()
         kr = calculate_fear_greed_kr(kr, 'KOSPI', 'KOSPI')

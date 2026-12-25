@@ -1,7 +1,5 @@
 # market-dashboard
 
-## 국내 시장 체온계 데이터 업데이트 (data/krx_market.csv)
-1. data.krx.co.kr 로그인 → 개발자 콘솔에서 `tools/krx_fetch.js` 실행 → `await krxFetch('시작일','종료일')`
-2. 출력 줄을 rows.txt로 저장 → `python tools/append_krx.py rows.txt --bond 20261215,3.61,3.65`
-   (국고채 금리: 금융투자협회 채권정보센터 최종호가수익률 5년·10년)
-3. data/krx_market.csv 커밋
+## 국내 시장 데이터 (data/krx_market.csv)
+- 2026-12-25부터 KRX Data Marketplace가 자동 수집(크롤링)을 금지해 KRX 자동 조회 코드와 업데이트 버튼을 삭제함
+- 공공데이터포털(금융위원회 지수·파생상품 시세)과 한국은행 ECOS API로 전환 예정
