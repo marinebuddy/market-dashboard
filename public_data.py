@@ -1,0 +1,156 @@
+# ============================================================
+# 공공데이터포털(금융위원회) 무료 API로 국내 시장 데이터 받기
+#   - 주가지수시세: 코스피, 코스닥 종가
+#   - 파생상품지수시세: 코스피 200 변동성지수(VKOSPI)
+#   - 옵션시세: 코스피200 옵션(월물) 콜·풋 거래량 합계 → 풋/콜 비율
+# 출처: 금융위원회, 공공데이터포털(data.go.kr), 공공누리 제1유형
+# 갱신: 기준일 다음 영업일 오후 1시 이후
+# 필요한 Streamlit Secrets: DATA_GO_KR_KEY (GitHub 저장용: GITHUB_TOKEN, 없으면 화면에만 반영)
+# ============================================================
+
+import base64
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import requests
+import streamlit as st
+
+CSV = Path(__file__).parent / "data" / "public_market.csv"
+REPO = "marinebuddy/market-dashboard"
+CSV_IN_REPO = "data/public_market.csv"
+KST = ZoneInfo("Asia/Seoul")
+BASE = "https://apis.data.go.kr/1160100"
+INDEX_API = BASE + "/GetMarketIndexInfoService_V3"
+DRV_API = BASE + "/GetDerivativeProductInfoService_V3"
+COLS = ["date", "kospi", "kosdaq", "vkospi", "call_vol", "put_vol", "source"]
+SOURCE_NOTE = "출처: 금융위원회 · 공공데이터포털(data.go.kr) 지수시세정보·파생상품시세정보 (공공누리 제1유형)"
+
+
+def _get(url, **params):
+    """공공데이터 API 호출 (일시 오류는 잠시 쉬고 최대 3번 재시도)"""
+    p = {"serviceKey": st.secrets["DATA_GO_KR_KEY"], "resultType": "json", "numOfRows": "1000", "pageNo": "1"}
+    p.update(params)
+    last = ""
+    for attempt in range(3):
+        try:
+            r = requests.get(url, params=p, timeout=30)
+            body = r.json()["response"]["body"]
+            items = body["items"]["item"] if body.get("items") else []
+            return items, int(body.get("totalCount") or 0)
+        except Exception as e:
+            last = f"{type(e).__name__}"
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"공공데이터 API 호출 실패 ({last})")
+
+
+def index_series(api_op, name, start, end):
+    """기간 내 지수 종가 {YYYYMMDD: 종가}"""
+    items, _ = _get(f"{INDEX_API}/{api_op}", idxNm=name, beginBasDt=start, endBasDt=end)
+    out = {x["basDt"]: float(x["clpr"]) for x in items if x.get("idxNm") == name}
+    if not out:   # 기간 조회가 안 되면 날짜별로
+        for d in pd.bdate_range(start, end).strftime("%Y%m%d"):
+            items, _ = _get(f"{INDEX_API}/{api_op}", idxNm=name, basDt=d)
+            out.update({x["basDt"]: float(x["clpr"]) for x in items if x.get("idxNm") == name})
+    return out
+
+
+def option_volume(day):
+    """하루치 코스피200 옵션(월물) 콜·풋 거래량 합계. 데이터 없으면 None"""
+    call = put = 0
+    page, seen = 1, 0
+    while True:
+        items, total = _get(f"{DRV_API}/getOptionsPriceInfo_V3", basDt=day, pageNo=str(page))
+        if not items:
+            break
+        for x in items:
+            if x.get("prdCtg") != "파생 옵션 코스피200":
+                continue
+            parts = str(x.get("itmsNm", "")).split()
+            vol = int(float(x.get("trqu") or 0))
+            if len(parts) > 1 and parts[1] == "C":
+                call += vol
+            elif len(parts) > 1 and parts[1] == "P":
+                put += vol
+        seen += len(items)
+        if seen >= total:
+            break
+        page += 1
+    return (call, put) if (call + put) > 0 else None
+
+
+def fetch_range(start, end, log=print):
+    """start~end(YYYYMMDD) 데이터 → DataFrame"""
+    log("지수 조회 중…")
+    k = index_series("getStockMarketIndex_V3", "코스피", start, end)
+    q = index_series("getStockMarketIndex_V3", "코스닥", start, end)
+    v = index_series("getDerivationProductMarketIndex_V3", "코스피 200 변동성지수", start, end)
+    rows = []
+    days = sorted(set(k) & set(q) & set(v))
+    for i, d in enumerate(days, 1):
+        log(f"옵션 거래량 조회 중… {d} ({i}/{len(days)})")
+        ov = option_volume(d)
+        if ov is None:
+            continue
+        rows.append({"date": pd.Timestamp(d), "kospi": k[d], "kosdaq": q[d], "vkospi": v[d],
+                     "call_vol": ov[0], "put_vol": ov[1], "source": "public"})
+    return pd.DataFrame(rows, columns=COLS)
+
+
+def save_to_github(csv_text, message):
+    token = st.secrets.get("GITHUB_TOKEN") if hasattr(st, "secrets") else None
+    if not token:
+        return False
+    url = f"https://api.github.com/repos/{REPO}/contents/{CSV_IN_REPO}"
+    h = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+    sha = requests.get(url, headers=h, params={"ref": "main"}, timeout=20).json().get("sha")
+    r = requests.put(url, headers=h, timeout=30, json={
+        "message": message, "branch": "main", "sha": sha,
+        "content": base64.b64encode(csv_text.encode("utf-8")).decode()})
+    if r.status_code not in (200, 201):
+        raise RuntimeError(f"GitHub 저장 실패 (HTTP {r.status_code} {r.json().get('message', '')})")
+    return True
+
+
+def run_update(log=print):
+    df = pd.read_csv(CSV, parse_dates=["date"])
+    last = df["date"].max()
+    now = datetime.now(KST)
+    # 공공데이터는 다음 영업일 오후 1시 이후 갱신 → 오늘 13시 이후면 어제까지, 전이면 그저께까지
+    end = (now - timedelta(days=1 if now.hour >= 13 else 2)).date()
+    start = (last + timedelta(days=1)).date()
+    if end < start:
+        return f"이미 최신입니다 (마지막 {last:%Y-%m-%d})"
+    new = fetch_range(start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), log)
+    if new.empty:
+        return f"새로 받을 데이터가 없습니다 ({start} ~ {end}, 휴장일이거나 아직 갱신 전)"
+    df = pd.concat([df[~df["date"].isin(new["date"])], new]).sort_values("date")[COLS]
+    csv_text = df.to_csv(index=False, date_format="%Y-%m-%d")
+    CSV.write_text(csv_text)
+    saved = save_to_github(csv_text, f"공공데이터 업데이트 {new['date'].min():%Y%m%d}~{new['date'].max():%Y%m%d}")
+    msg = f"{len(new)}일 추가: {new['date'].min():%Y-%m-%d} ~ {new['date'].max():%Y-%m-%d}"
+    if not saved:
+        msg += " (GITHUB_TOKEN이 없어 이번 실행에만 반영됨 — 앱이 다시 시작되면 다시 받아야 함)"
+    return msg
+
+
+def update_button(key):
+    df = pd.read_csv(CSV, parse_dates=["date"])
+    if st.session_state.get("pub_upd_msg"):
+        st.success(st.session_state.pop("pub_upd_msg"))
+    c1, c2 = st.columns([1, 3])
+    clicked = c1.button("🔄 공공데이터로 업데이트", key=key, width="stretch")
+    c2.caption(f"마지막 데이터: **{df['date'].max():%Y-%m-%d}** · 공공데이터는 기준일 다음 영업일 오후 1시 이후 갱신")
+    if clicked:
+        with st.status("공공데이터 업데이트 중…", expanded=True) as status:
+            try:
+                msg = run_update(st.write)
+                status.update(label=msg, state="complete")
+                st.cache_data.clear()
+                st.session_state["pub_upd_msg"] = msg
+                st.rerun()
+            except Exception as e:
+                status.update(label="업데이트 실패", state="error")
+                st.error(str(e))

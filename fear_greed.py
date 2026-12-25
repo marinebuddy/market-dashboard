@@ -1232,27 +1232,48 @@ def load_korea_data():
     })
 
 
-def calculate_fear_greed_kr(df, index_col, label):
-    """원본 calculate_fear_greed + calculate_macd + build_fg_history 국면 판정"""
+PUB_CSV = Path(__file__).parent / 'data' / 'public_market.csv'
+
+
+@st.cache_data(ttl=600)
+def load_korea_public():
+    """공공데이터(+ 12/18까지 KRX) 기반 데이터: 지수, VKOSPI, 코스피200 옵션 콜·풋 거래량"""
+    k = pd.read_csv(PUB_CSV, parse_dates=['date']).set_index('date').sort_index()
+    return pd.DataFrame({
+        'KOSPI': k['kospi'], 'KOSDAQ': k['kosdaq'], 'VKOSPI': k['vkospi'],
+        'CALL5': k['call_vol'].rolling(5, min_periods=1).mean(),
+        'PUT5': k['put_vol'].rolling(5, min_periods=1).mean(),
+    })
+
+
+def calculate_fear_greed_kr(df, index_col, label, variant='C'):
+    """variant='C' : 모멘텀·RSI·VKOSPI·풋콜 각 25% (공공데이터, 현재 사용)
+       variant='orig': 원본 안2 (모멘텀·RSI·VKOSPI·풋콜 20%, 국채선물차·금리차 10%)
+       + EMA20 + MACD 오실레이터 + MA60 국면(3거래일 확인)"""
     r = df.copy()
     px = r[index_col]
     ma125 = px.rolling(125).mean()
-    feats = pd.DataFrame({
+    feats = {
         'Momentum': (px - ma125) / ma125 * 100,
         'PutCall': r['PUT5'] / r['CALL5'].replace(0, np.nan),
         'Volatility': r['VKOSPI'],
-        'BondDiff': r['Y10'] - r['Y5'],
-        'FuturesDiff': r['F10'] - r['F5'],
         'RSI_10': calculate_rsi(px, window=10),
-    }).replace([np.inf, -np.inf], np.nan)
+    }
+    if variant == 'orig':
+        feats['BondDiff'] = r['Y10'] - r['Y5']
+        feats['FuturesDiff'] = r['F10'] - r['F5']
+    feats = pd.DataFrame(feats).replace([np.inf, -np.inf], np.nan)
     valid = feats.dropna()
 
     for c in ['FG_Score', 'FG_EMA20_Score', 'Oscillator']:
         r[f'{label}_{c}'] = np.nan
     if not valid.empty:
         sc = pd.DataFrame(MinMaxScaler().fit_transform(valid), index=valid.index, columns=valid.columns)
-        fgi = (sc['Momentum'] * 0.20 + (1 - sc['PutCall']) * 0.20 + (1 - sc['Volatility']) * 0.20
-               + sc['BondDiff'] * 0.10 + sc['FuturesDiff'] * 0.10 + sc['RSI_10'] * 0.20)
+        if variant == 'orig':
+            fgi = (sc['Momentum'] * 0.20 + (1 - sc['PutCall']) * 0.20 + (1 - sc['Volatility']) * 0.20
+                   + sc['BondDiff'] * 0.10 + sc['FuturesDiff'] * 0.10 + sc['RSI_10'] * 0.20)
+        else:
+            fgi = (sc['Momentum'] + (1 - sc['PutCall']) + (1 - sc['Volatility']) + sc['RSI_10']) * 0.25
         full = pd.Series(np.nan, index=r.index)
         full.loc[fgi.index] = fgi
         # 원본과 같이 NaN 포함 전체 열에 EMA/MACD 적용
@@ -1334,15 +1355,15 @@ def plot_fear_greed_kr(df, label, price_col, market):
     ax_osc.tick_params(axis='y', labelcolor=COL_OSC)
 
     latest = df.dropna(subset=[fg, oc]).iloc[-1]
-    fig.suptitle(f'{market} | Option 2 + MA{REGIME_MA} ({REGIME_CONFIRM_DAYS}-day confirmation)', fontsize=18, y=.98)
+    fig.suptitle(f'{market} | Option C (4 x 25%) + MA{REGIME_MA} ({REGIME_CONFIRM_DAYS}-day confirmation)', fontsize=18, y=.98)
     ax_fg.set_title(f"{latest.name:%Y-%m-%d}   Fear & Greed {latest[fg]:.1f} | EMA20 {latest[ema]:.1f} | "
                     f"Oscillator {latest[oc]:+.4f}", fontsize=13, pad=10)
     ax_fg.legend(handles=[l_fg, l_ema, l_osc, l_price, l_ma], loc='upper left', ncol=3, frameon=True)
     fig.legend(handles=[Patch(facecolor=palette[k], label=v) for k, v in
                         [('Bull', 'Bull regime'), ('Bear', 'Bear regime'), ('Unknown', 'Not available')]],
                loc='lower center', bbox_to_anchor=(.47, .09), ncol=3, frameon=False)
-    fig.text(.08, .055, 'Option 2: Momentum, RSI, VKOSPI, Put/Call 20% each; futures spread and yield spread 10% each.',
-             fontsize=10, color='#666666')
+    fig.text(.08, .055, 'Option C: Momentum(125d), RSI(10d), VKOSPI, Put/Call(KOSPI200 options, 5d) 25% each. '
+             'Source: FSC / data.go.kr (KOGL Type 1); KRX until 2026-12-18.', fontsize=10, color='#666666')
     fig.text(.08, .028, 'Dashed horizontal lines: full-sample oscillator P10/P90 (retrospective reference only). '
              'F&G requires 125 trading days.', fontsize=10, color='#666666')
     st.pyplot(fig)
@@ -1508,16 +1529,18 @@ KR_GUIDE = """
 ---
 
 ### 1. Fear & Greed 지수 (0~100)
-6개 지표를 각각 0~1로 환산한 뒤 가중 합산해 100을 곱합니다.
+4개 지표를 각각 0~1로 환산한 뒤 25%씩 합산해 100을 곱합니다 (**C안**, 2026-12-25부터).
 
 | 지표 | 계산 | 비중 | 높을수록 |
 |---|---|---|---|
-| 125일 모멘텀 | (지수 − 125일 평균) ÷ 125일 평균 × 100 | 20% | 탐욕 |
-| RSI 10일 | 최근 10일 상승폭 평균 ÷ (상승+하락폭 평균) | 20% | 탐욕 |
-| VKOSPI | 코스피200 변동성지수 | 20% | **공포** (역으로 반영) |
-| Put/Call | 코스피200 옵션 풋 매수량 5일 평균 ÷ 콜 매수량 5일 평균 | 20% | **공포** (역으로 반영) |
-| 국채선물지수 차이 | 10년 국채선물지수 − 5년 국채선물 추종지수 | 10% | 탐욕 |
-| 국고채 금리차 | 국고 10년 − 5년 금리 (%p) | 10% | 탐욕 |
+| 125일 모멘텀 | (지수 − 125일 평균) ÷ 125일 평균 × 100 | 25% | 탐욕 |
+| RSI 10일 | 최근 10일 상승폭 평균 ÷ (상승+하락폭 평균) | 25% | 탐욕 |
+| VKOSPI | 코스피200 변동성지수 | 25% | **공포** (역으로 반영) |
+| Put/Call | 코스피200 옵션(월물) 풋 거래량 5일 평균 ÷ 콜 거래량 5일 평균 | 25% | **공포** (역으로 반영) |
+
+- **원본(안2)과의 차이**: 원본에는 국채선물지수 차이(10%)와 국고채 10년−5년 금리차(10%)가 더 있었습니다. 두 지표가 거의 정반대로 움직여(상관 −0.91) 합계가 늘 10점 안팎으로 일정했기 때문에 빼고, 나머지 4개를 25%씩 씁니다. 원본과의 상관은 약 0.99입니다(Fear & Greed 탭의 「원본 공식과 비교」 참고).
+- **데이터 출처**: 2026-12-18까지는 KRX 정보데이터시스템, 그 뒤로는 금융위원회·공공데이터포털 무료 API(기준일 다음 영업일 오후 1시 이후 갱신). KRX는 2026-12-25부터 자동 수집을 금지했습니다.
+- 풋/콜은 KRX 시절 "전체 투자자 매수량", 공공데이터는 "거래량 합계"입니다. 정규장 기준이라 수치가 약 10% 작지만 비율은 거의 같습니다.
 
 - **0~1 환산**: 전체 기간의 최솟값=0, 최댓값=1로 바꿉니다(Min-Max). 그래서 **새 데이터가 들어오면 과거 점수도 조금씩 바뀔 수 있습니다.** 사후 비교용이지, 그날그날 확정되는 신호가 아닙니다.
 - **125거래일 필요**: 모멘텀 계산에 125일 평균이 필요해서 데이터 시작(2025-12-12) 후 약 6개월이 지나야 점수가 나옵니다.
@@ -1572,11 +1595,35 @@ KR_GUIDE = """
 | 하락장 + F&G 하락 지속 + Impulse 빨강 | 추세 하락 중, 바닥 확인 전 관망 |
 
 ### 데이터와 한계
-- **출처**: KRX 정보데이터시스템(지수, VKOSPI, 국채선물지수, 옵션 투자자별 매수량, 투자자별 순매수), 금융투자협회 최종호가수익률(국고채 5년·10년)
+- **출처**: 금융위원회·공공데이터포털(지수, VKOSPI, 코스피200 옵션 거래량), 2026-12-18까지 KRX 정보데이터시스템. 개인 순매수는 KRX 데이터(2026-12-18까지)
 - **기간**: 2025-12-12부터. 자료가 쌓일수록 Min-Max 기준과 분위선이 안정됩니다.
 - **옵션 만기일**(매월 둘째 목요일) 전후에는 옵션 거래량이 크게 변해 Put/Call이 왜곡될 수 있어 5일 평균을 씁니다.
 - 이 화면은 투자 판단을 돕는 참고 도구이며, 매매 신호를 보장하지 않습니다.
 """
+
+
+def show_variant_comparison(kr_c):
+    """C안 vs 원본 안2 (KRX 데이터가 있는 2026-12-18까지)"""
+    with st.expander('원본 공식(안2, 6개 지표)과 비교'):
+        try:
+            o = load_korea_data()
+            rows = []
+            for lb in ['KOSPI', 'KOSDAQ']:
+                oo = calculate_fear_greed_kr(o, lb, lb, variant='orig')
+                a = kr_c[f'{lb}_FG_Score']; b = oo[f'{lb}_FG_Score']
+                both = pd.concat([a, b], axis=1, keys=['C', 'O']).dropna()
+                oc = pd.concat([kr_c[f'{lb}_Oscillator'], oo[f'{lb}_Oscillator']], axis=1, keys=['C', 'O']).loc[both.index]
+                rows.append({'지수': lb, '비교 기간': f'{both.index.min():%Y-%m-%d} ~ {both.index.max():%Y-%m-%d}',
+                             '상관계수': round(both['C'].corr(both['O']), 3),
+                             '평균 차이(점)': round((both['C'] - both['O']).abs().mean(), 1),
+                             '오실레이터 방향 일치': f"{(np.sign(oc['C']) == np.sign(oc['O'])).mean():.0%}",
+                             f'{both.index.max():%m/%d} C안': round(both['C'].iloc[-1], 1),
+                             f'{both.index.max():%m/%d} 원본': round(both['O'].iloc[-1], 1)})
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch')
+            st.caption('원본의 국채선물지수 차이와 국고채 금리차는 서로 반대로 움직여(상관 −0.91) 합계가 거의 일정했기 때문에, '
+                       '두 항목을 빼고 나머지 4개를 25%씩 쓰는 C안으로 바꿨습니다.')
+        except Exception as e:
+            st.info(f'비교할 수 없습니다: {e}')
 
 
 def show_korea():
@@ -1584,13 +1631,13 @@ def show_korea():
     display_months = st.sidebar.selectbox(
         '그래프 표시 기간', [6, 12, 18], index=1,
         format_func=lambda m: f'최근 {m}개월', key='kr_fg_months')
-    st.caption('안2: 125일 모멘텀 · RSI 10일 · VKOSPI · Put/Call 각 20%, 국채선물지수 차이 · 국고채 10년-5년 금리차 각 10% '
-               '+ EMA20 + Oscillator | 배경: MA60 국면(3거래일 확인) | 데이터: KRX · 금융투자협회')
-    _last = pd.read_csv(KR_CSV, usecols=['date'])['date'].max()
-    st.info(f'데이터는 {_last}까지입니다. KRX가 2026-12-25부터 자동 수집을 금지해 업데이트 버튼을 없앴고, '
-            '공공데이터포털·한국은행 ECOS 무료 API로 전환을 준비하고 있습니다.')
+    st.caption('C안: 125일 모멘텀 · RSI 10일 · VKOSPI · 풋/콜 비율(코스피200 옵션 5일) 각 25% + EMA20 + Oscillator '
+               '| 배경: MA60 국면(3거래일 확인)')
+    import public_data
+    public_data.update_button('kr_pub_update')
+    st.caption(public_data.SOURCE_NOTE + ' · 2026-12-18까지는 KRX 정보데이터시스템')
     try:
-        kr = load_korea_data()
+        kr = load_korea_public()
         kr = calculate_fear_greed_kr(kr, 'KOSPI', 'KOSPI')
         kr = calculate_fear_greed_kr(kr, 'KOSDAQ', 'KOSDAQ')
         kr = add_kr_price_indicators(kr)
@@ -1623,6 +1670,7 @@ def show_korea():
         plot_fear_greed_kr(recent, 'KOSDAQ', 'KOSDAQ', 'KOSDAQ')
         st.caption('보는 법: 파란선(당일 심리)이 주황선(EMA20) 위면 심리 개선, 보라선(오실레이터)이 0선을 위로 뚫으면 공포 둔화. '
                    '자세한 내용은 「📖 상세 설명」 탭.')
+        show_variant_comparison(kr)
     with tab_imp:
         plot_impulse_kr(recent, 'KOSPI', f'KOSPI – Elder Impulse System (Last {n} Months)')
         plot_impulse_kr(recent, 'KOSDAQ', f'KOSDAQ – Elder Impulse System (Last {n} Months)')
@@ -1632,6 +1680,7 @@ def show_korea():
         plot_td_kr(recent, 'KOSDAQ', f'KOSDAQ – Daily DeMark TD Setup (Sell=4, Buy=2, Last {n} Months)')
         st.caption('Sell Setup = 종가 > 4일 전 종가 연속 일수(단기 과열), Buy Setup = 종가 < 2일 전 종가 연속 일수(단기 과매도)')
     with tab_cap:
+        st.warning('개인 순매수는 공공데이터에 없어 2026-12-18(KRX 마지막 데이터)에서 멈춰 있습니다.')
         plot_capitulation_kr(display_months)
         st.caption('3사분면(지수 하락 + 개인 순매도)이 2거래일 이상 이어지면 개인 항복 후보(빨간 점). 개인 순매수는 KRX 코스피 기준.')
     with tab_help:
