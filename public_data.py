@@ -106,7 +106,13 @@ def save_to_github(csv_text, message):
         return False
     url = f"https://api.github.com/repos/{REPO}/contents/{CSV_IN_REPO}"
     h = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-    sha = requests.get(url, headers=h, params={"ref": "main"}, timeout=20).json().get("sha")
+    cur = requests.get(url, headers=h, params={"ref": "main"}, timeout=20).json()
+    sha = cur.get("sha")
+    try:
+        if base64.b64decode(cur.get("content", "")).decode("utf-8") == csv_text:
+            return True   # 이미 GitHub과 같음
+    except Exception:
+        pass
     r = requests.put(url, headers=h, timeout=30, json={
         "message": message, "branch": "main", "sha": sha,
         "content": base64.b64encode(csv_text.encode("utf-8")).decode()})
@@ -125,18 +131,23 @@ def run_update(log=print):
     have = set(df["date"].dt.strftime("%Y%m%d"))
     gaps = [d for d in pd.bdate_range(last - timedelta(days=7), last).strftime("%Y%m%d") if d not in have]
     start = (pd.Timestamp(gaps[0]) if gaps else last + timedelta(days=1)).date()
+    def _sync(msg):   # 화면에만 있고 GitHub에 없던 데이터도 저장
+        saved = save_to_github(df.to_csv(index=False, date_format="%Y-%m-%d"), f"공공데이터 동기화 ~{last:%Y%m%d}")
+        return msg + (" · GitHub 저장 확인" if saved else "")
     if end < start:
-        return f"이미 최신입니다 (마지막 {last:%Y-%m-%d})"
+        return _sync(f"이미 최신입니다 (마지막 {last:%Y-%m-%d})")
     new = fetch_range(start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), log)
     new = new[~new["date"].isin(df.loc[df["source"] == "krx", "date"])]   # KRX 확정치는 유지
     if new.empty:
-        return f"새로 받을 데이터가 없습니다 ({start} ~ {end}, 휴장일이거나 아직 갱신 전)"
+        return _sync(f"새로 받을 데이터가 없습니다 ({start} ~ {end}, 휴장일이거나 아직 갱신 전)")
     df = pd.concat([df[~df["date"].isin(new["date"])], new]).sort_values("date")[COLS]
     csv_text = df.to_csv(index=False, date_format="%Y-%m-%d")
     CSV.write_text(csv_text)
     saved = save_to_github(csv_text, f"공공데이터 업데이트 {new['date'].min():%Y%m%d}~{new['date'].max():%Y%m%d}")
     msg = f"{len(new)}일 추가: {new['date'].min():%Y-%m-%d} ~ {new['date'].max():%Y-%m-%d}"
-    if not saved:
+    if saved:
+        msg += " · GitHub 저장 완료"
+    else:
         msg += " (GITHUB_TOKEN이 없어 이번 실행에만 반영됨 — 앱이 다시 시작되면 다시 받아야 함)"
     return msg
 
