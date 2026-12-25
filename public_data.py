@@ -2,10 +2,12 @@
 # 공공데이터포털(금융위원회) 무료 API로 국내 시장 데이터 받기
 #   - 주가지수시세: 코스피, 코스닥 종가
 #   - 파생상품지수시세: 코스피 200 변동성지수(VKOSPI)
+#   - 파생상품지수시세: 5년·10년 국채선물지수
 #   - 옵션시세: 코스피200 옵션(월물) 콜·풋 거래량 합계 → 풋/콜 비율
-# 출처: 금융위원회, 공공데이터포털(data.go.kr), 공공누리 제1유형
+#   - 한국은행 ECOS: 국고채 5년·10년 금리 (시장금리 일별, 817Y002)
+# 출처: 금융위원회, 공공데이터포털(data.go.kr), 공공누리 제1유형 / 한국은행 경제통계시스템(ECOS)
 # 갱신: 기준일 다음 영업일 오후 1시 이후
-# 필요한 Streamlit Secrets: DATA_GO_KR_KEY (GitHub 저장용: GITHUB_TOKEN, 없으면 화면에만 반영)
+# 필요한 Streamlit Secrets: DATA_GO_KR_KEY, ECOS_KEY(없으면 금리는 비워 둠), GITHUB_TOKEN(없으면 화면에만 반영)
 # ============================================================
 
 import base64
@@ -25,8 +27,12 @@ KST = ZoneInfo("Asia/Seoul")
 BASE = "https://apis.data.go.kr/1160100"
 INDEX_API = BASE + "/GetMarketIndexInfoService_V3"
 DRV_API = BASE + "/GetDerivativeProductInfoService_V3"
-COLS = ["date", "kospi", "kosdaq", "vkospi", "call_vol", "put_vol", "source"]
+ECOS_API = "https://ecos.bok.or.kr/api/StatisticSearch"
+ECOS_ITEMS = {"y5": "010200001", "y10": "010210000"}        # 817Y002 국고채(5년)·국고채(10년)
+COLS = ["date", "kospi", "kosdaq", "vkospi", "call_vol", "put_vol", "f5", "f10", "y5", "y10", "source"]
+EXTRA = ["f5", "f10", "y5", "y10"]                           # 나중에 채워 넣을 수 있는 열
 SOURCE_NOTE = "출처: 금융위원회 · 공공데이터포털(data.go.kr) 지수시세정보·파생상품시세정보 (공공누리 제1유형)"
+ECOS_NOTE = "국고채 금리: 한국은행 경제통계시스템(ECOS) 시장금리(일별)"
 
 
 def _get(url, **params):
@@ -55,6 +61,32 @@ def index_series(api_op, name, start, end):
         if d not in out:
             items, _ = _get(f"{INDEX_API}/{api_op}", idxNm=name, basDt=d)
             out.update({x["basDt"]: float(x["clpr"]) for x in items if x.get("idxNm") == name})
+    return out
+
+
+def ecos_yields(start, end):
+    """국고채 5년·10년 금리 {열: {YYYYMMDD: 값}}. ECOS_KEY가 없으면 빈 값"""
+    key = st.secrets.get("ECOS_KEY") if hasattr(st, "secrets") else None
+    out = {k: {} for k in ECOS_ITEMS}
+    if not key:
+        return out
+    for col, item in ECOS_ITEMS.items():
+        url = f"{ECOS_API}/{key}/json/kr/1/1000/817Y002/D/{start}/{end}/{item}"
+        for attempt in range(3):
+            try:
+                rows = requests.get(url, timeout=30).json().get("StatisticSearch", {}).get("row", [])
+                out[col] = {r["TIME"]: float(r["DATA_VALUE"]) for r in rows}
+                break
+            except Exception:
+                time.sleep(2 * (attempt + 1))
+    return out
+
+
+def extra_series(start, end):
+    """국채선물지수·국고채 금리 {열: {YYYYMMDD: 값}} (기간 조회라 빠름)"""
+    out = {"f5": index_series("getDerivationProductMarketIndex_V3", "5년 국채선물 추종 지수", start, end),
+           "f10": index_series("getDerivationProductMarketIndex_V3", "10년국채선물지수", start, end)}
+    out.update(ecos_yields(start, end))
     return out
 
 
@@ -88,6 +120,7 @@ def fetch_range(start, end, log=print):
     k = index_series("getStockMarketIndex_V3", "코스피", start, end)
     q = index_series("getStockMarketIndex_V3", "코스닥", start, end)
     v = index_series("getDerivationProductMarketIndex_V3", "코스피 200 변동성지수", start, end)
+    ex = extra_series(start, end)
     rows = []
     days = sorted(set(k) & set(q) & set(v))
     for i, d in enumerate(days, 1):
@@ -96,7 +129,8 @@ def fetch_range(start, end, log=print):
         if ov is None:
             continue
         rows.append({"date": pd.Timestamp(d), "kospi": k[d], "kosdaq": q[d], "vkospi": v[d],
-                     "call_vol": ov[0], "put_vol": ov[1], "source": "public"})
+                     "call_vol": ov[0], "put_vol": ov[1], "source": "public",
+                     **{c: ex[c].get(d) for c in EXTRA}})
     return pd.DataFrame(rows, columns=COLS)
 
 
@@ -121,8 +155,33 @@ def save_to_github(csv_text, message):
     return True
 
 
+def fill_extra(df, log=print):
+    """최근 60일 중 국채선물지수·금리가 빈 날을 다시 채움. 채운 칸 수 반환"""
+    recent = df["date"] >= df["date"].max() - timedelta(days=60)
+    miss = df[recent & df[EXTRA].isna().any(axis=1)]
+    if miss.empty:
+        return 0
+    log("국채선물지수·국고채 금리 채우는 중…")
+    ex = extra_series(miss["date"].min().strftime("%Y%m%d"), miss["date"].max().strftime("%Y%m%d"))
+    n = 0
+    for i in miss.index:
+        d = df.at[i, "date"].strftime("%Y%m%d")
+        for c in EXTRA:
+            if pd.isna(df.at[i, c]) and d in ex[c]:
+                df.at[i, c] = ex[c][d]
+                n += 1
+    return n
+
+
 def run_update(log=print):
     df = pd.read_csv(CSV, parse_dates=["date"])
+    for c in COLS:
+        if c not in df:
+            df[c] = None
+    df = df[COLS]
+    filled = fill_extra(df, log)
+    if filled:
+        log(f"빈 칸 {filled}개 채움")
     last = df["date"].max()
     now = datetime.now(KST)
     # 공공데이터는 다음 영업일 오후 1시 이후 갱신 → 오늘 13시 이후면 어제까지, 전이면 그저께까지
@@ -133,6 +192,9 @@ def run_update(log=print):
     start = (pd.Timestamp(gaps[0]) if gaps else last + timedelta(days=1)).date()
     def _sync(msg):   # 화면에만 있고 GitHub에 없던 데이터도 저장
         saved = save_to_github(df.to_csv(index=False, date_format="%Y-%m-%d"), f"공공데이터 동기화 ~{last:%Y%m%d}")
+        if filled:
+            CSV.write_text(df.to_csv(index=False, date_format="%Y-%m-%d"))
+            msg += f" · 국채선물·금리 빈 칸 {filled}개 채움"
         return msg + (" · GitHub 저장 확인" if saved else "")
     if end < start:
         return _sync(f"이미 최신입니다 (마지막 {last:%Y-%m-%d})")
