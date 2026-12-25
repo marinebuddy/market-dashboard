@@ -11,8 +11,8 @@ st.set_page_config(page_title=SITE_TITLE, layout="wide")
 
 # 임시 진단 (?apidiag=1)
 if st.query_params.get("apidiag"):
-    import api_diag
-    api_diag.run()
+    import importlib, api_diag
+    importlib.reload(api_diag).run()
     st.stop()
 
 # 2) 사이드바 꾸미기 (CSS). 색을 바꾸고 싶으면 # 뒤의 색상 코드만 고치면 됨
