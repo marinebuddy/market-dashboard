@@ -20,11 +20,11 @@ def call(path, **params):
 def run():
     st.title("공공데이터 API 진단")
     d = "20261218"
-    code, tot, items = call("GetMarketIndexInfoService_V3/getStockMarketIndex", basDt=d, idxNm="코스피")
+    code, tot, items = call("GetMarketIndexInfoService_V3/getStockMarketIndex_V3", basDt=d, idxNm="코스피")
     st.markdown(f"**주가지수 코스피** → {code}, total {tot}")
     st.write(items[:3] if isinstance(items, list) else items)
 
-    code, tot, items = call("GetMarketIndexInfoService_V3/getDerivationProductMarketIndex", basDt=d)
+    code, tot, items = call("GetMarketIndexInfoService_V3/getDerivationProductMarketIndex_V3", basDt=d)
     st.markdown(f"**파생상품지수** → {code}, total {tot}")
     if isinstance(items, list):
         st.write(items[:1])
@@ -34,7 +34,7 @@ def run():
     else:
         st.code(items)
 
-    code, tot, items = call("GetDerivativeProductInfoService_V3/getOptionsPriceInfo", basDt=d)
+    code, tot, items = call("GetDerivativeProductInfoService_V3/getOptionsPriceInfo_V3", basDt=d)
     st.markdown(f"**옵션시세** → {code}, total {tot}")
     if isinstance(items, list):
         st.write(items[:2])
